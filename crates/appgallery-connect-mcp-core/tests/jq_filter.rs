@@ -354,7 +354,7 @@ async fn custom_tools_inherit_access_level_and_toolset() {
     let client = connect(read).await;
     let names = tool_names(&client).await;
     assert!(names.iter().any(|n| n == "main_app_reviews"), "{names:?}");
-    // Уровень выше разрешённого: инструмент не регистрируется, вызов объясняет флаг.
+    // Уровень выше разрешённого: инструмент не регистрируется, вызов объясняет нужные права.
     assert!(!names.iter().any(|n| n == "rename_main_app"), "{names:?}");
     let result = call(&client, "rename_main_app", json!({"body": {}})).await;
     assert_eq!(result.is_error, Some(true));

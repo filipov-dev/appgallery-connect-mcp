@@ -114,7 +114,7 @@ pub fn describe_api_error(err: &ApiError) -> String {
     }
 }
 
-/// Как [`describe_api_error`], с учётом режима сервера: в HTTP-режиме (`serve --http`)
+/// Как [`describe_api_error`], с учётом режима сервера: в HTTP-режиме
 /// API-клиента проекта, вход пользователя и секреты приложений настраивает оператор сервера
 /// на своём хосте, а не пользователь в своём терминале, поэтому подсказка называет
 /// оператора.
@@ -126,9 +126,9 @@ pub fn describe_api_error_for(err: &ApiError, http: bool) -> String {
              server is not accepted by the services of a project. The request was not sent. This server runs \
              remotely over HTTP: ask the user to have the server operator add the API client \
              of this project to the server profile (`appgallery-connect-mcp auth project add \
-             --project-id {project_id}` on the server host; a server started with \
-             --secret-file has no project-level API clients) and restart the server; never ask \
-             for the client ID or secret in the conversation"
+             --project-id {project_id}` on the server host; a server with `secret_file` in its \
+             HTTP config file has no project-level API clients) and restart the server; never \
+             ask for the client ID or secret in the conversation"
         ),
         // Вход пользователя на HTTP-сервере настраивает оператор на своём хосте.
         ApiError::Token(detail @ TokenError::SignIn(_)) if http => format!(
@@ -371,7 +371,7 @@ mod tests {
         };
         let text = describe_api_error_for(&err, true);
         assert!(text.contains("server operator"), "{text}");
-        assert!(text.contains("--secret-file"), "{text}");
+        assert!(text.contains("`secret_file`"), "{text}");
         assert!(text.contains("auth project add --project-id 100"), "{text}");
         assert!(!text.contains("their terminal"), "{text}");
         // Остальные ошибки от режима не зависят.

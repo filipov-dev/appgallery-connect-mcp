@@ -8,7 +8,7 @@
 | --- | --- |
 | `crates/appgallery-connect-api` | Клиент AppGallery Connect API: снимок спецификации и генератор таблицы операций (`build.rs`), регионы и хосты, исполнитель запросов (повторы, конверт результата, загрузка и скачивание файлов), access token, хранилище учётных данных. |
 | `crates/appgallery-connect-mcp-core` | MCP-инструменты поверх клиента API: реестр и уровни доступа, `api_search`, `api_request`, фильтр `jq`, пользовательские инструменты, динамические наборы, вырезание секретов, `FilePolicy`, составные инструменты (`src/composite/`). Не зависит от транспорта. |
-| `crates/appgallery-connect-mcp` | Бинарник `appgallery-connect-mcp`: CLI (`auth`, `connect`, `serve`, `tools`, `toolsets`, скрытый `jq-worker`), профили, регистрация в клиентах, транспорты stdio и HTTP (`serve --http`: токены доступа, файл секрета). |
+| `crates/appgallery-connect-mcp` | Бинарник `appgallery-connect-mcp`: CLI (`auth`, `connect`, `key exec`, `serve`, `call`, `ui`, `toolsets`, `tools`, скрытый `jq-worker`), профили, регистрация в клиентах, транспорты stdio и HTTP (`serve --http-config`: файл настроек, токены доступа, файл секрета). |
 
 ## Сборка и проверки
 
@@ -27,10 +27,10 @@ cargo test
 cargo run -p appgallery-connect-mcp -- --version
 cargo run -p appgallery-connect-mcp -- --help
 cargo run -p appgallery-connect-mcp -- toolsets
-cargo run -p appgallery-connect-mcp -- tools list --toolsets all --allow-destructive
+cargo run -p appgallery-connect-mcp -- tools list
 ```
 
-`toolsets` и `tools list` не нужны ни учётные данные, ни сеть: так удобно проверить, какие инструменты получились после правки спецификации.
+`toolsets` и `tools list` не нужны ни учётные данные, ни сеть: так удобно проверить, какие инструменты получились после правки спецификации. Уровень и наборы для `tools list` задаёт профиль. Чтобы не менять свои профили, укажите другой каталог настроек в `APPGALLERY_CONNECT_MCP_CONFIG_DIR`.
 
 ## Тесты
 
@@ -125,14 +125,14 @@ sh scripts/ci/install-test.sh target/install-fixture-macos
 
 | Задача | Где | Что делает |
 | --- | --- | --- |
-| `release-source` | Linux | `check-version.sh` сверяет тег с версией; `sync-public.sh` публикует код тега в публичный репозиторий одним коммитом `Release <tag>`; `publish-release.sh --prepare` создаёт черновик релиза. |
-| `release-linux-x86_64`, `release-linux-aarch64` | Linux | `linux-build.sh`: статический бинарник (musl, `cargo-zigbuild`) и архив `appgallery-connect-mcp-<tag>-linux-<arch>.tar.gz`, загрузка в черновик. |
-| `release-macos` | macOS | Universal-бинарник, подпись Developer ID и нотаризация (`macos-sign.sh --notarize`), архив `…-macos-universal.tar.gz` (`package.sh`), загрузка в черновик. |
-| `release-windows-x86_64` | Windows | Сборка MSVC со статическим CRT (`scripts/ci/windows-build.ps1`), проверка бинарника (`scripts/ci/windows-smoke.ps1`), архив `…-windows-x86_64.zip` без подписи кода (`windows-package.ps1`), загрузка в черновик (`windows-upload.ps1`). |
-| `release-publish` | Linux | `write-checksums.sh` собирает `SHA256SUMS` из сумм четырёх сборок; `publish-release.sh` проверяет ассеты и публикует релиз. |
-| `release-tap` | Linux | `update-tap.sh` обновляет формулу `appgallery-connect-mcp` в Homebrew tap; `update-installer.sh` обновляет ветку `install` публичного репозитория, где лежит только `install.sh` со списком релизов. Homebrew и `install.sh` — только для macOS и Linux. |
+| `release-source` | Linux | `check-version.sh` сверяет тег с версией; `sync-public.sh` публикует код тега в публичный репозиторий SourceCraft одним коммитом `Release <tag>`; `sync-github.sh` переносит ветку `main` и теги в его копию на GitHub; `github-release.sh --prepare` и `publish-release.sh --prepare` создают черновики релиза на GitHub и в SourceCraft. |
+| `release-linux-x86_64`, `release-linux-aarch64` | Linux | `linux-build.sh`: статический бинарник (musl, `cargo-zigbuild`) и архив `appgallery-connect-mcp-<tag>-linux-<arch>.tar.gz`, загрузка в черновик на GitHub (`github-release.sh --no-publish`). |
+| `release-macos` | macOS | Universal-бинарник, подпись Developer ID и нотаризация (`macos-sign.sh --notarize`), архив `…-macos-universal.tar.gz` (`package.sh`), загрузка в черновик на GitHub (`github-release.sh --no-publish`). |
+| `release-windows-x86_64` | Windows | Сборка MSVC со статическим CRT (`scripts/ci/windows-build.ps1`), проверка бинарника (`scripts/ci/windows-smoke.ps1`), архив `…-windows-x86_64.zip` без подписи кода (`windows-package.ps1`), загрузка в черновик на GitHub (`windows-upload.ps1`). |
+| `release-publish` | Linux | `write-checksums.sh` собирает `SHA256SUMS` из сумм четырёх сборок; `github-release.sh` проверяет архивы и публикует релиз на GitHub; `publish-release.sh` публикует релиз SourceCraft: `SHA256SUMS` и ссылки на архивы GitHub, без самих архивов. |
+| `release-tap` | Linux | `update-tap.sh` обновляет формулу `appgallery-connect-mcp` в Homebrew tap (архивы — с GitHub); `update-installer.sh` обновляет ветку `install` на GitHub и в SourceCraft, где лежит только `install.sh` со списком релизов. Homebrew и `install.sh` — только для macOS и Linux. |
 
-Скрипты лежат в `scripts/release/`, если не указано иное. В публичный репозиторий попадают только пути из белого списка `export-public.sh` (код, `README.md`, `docs/`, лицензии, `install.sh`); скрипты CI и релиза остаются в рабочем репозитории. Экспорт останавливается, если в тексте есть ссылки на внутренние системы или `gitleaks` находит секрет. Новый публичный файл в корне нужно добавить в белый список.
+Скрипты лежат в `scripts/release/`, если не указано иное. В публичный репозиторий попадают только пути из белого списка `export-public.sh` (код, `README.md`, `docs/`, лицензии, `install.sh`, примеры для Docker); скрипты CI и релиза остаются в рабочем репозитории. Экспорт останавливается, если в тексте есть ссылки на внутренние системы или `gitleaks` находит секрет. Новый публичный файл в корне нужно добавить в белый список.
 
 Проверить экспорт и скрипты локально, ничего не публикуя:
 
@@ -175,9 +175,9 @@ scripts/ci/musl-smoke.sh out/appgallery-connect-mcp --with-secret-service   # о
 scripts/ci/musl-smoke.sh out/appgallery-connect-mcp --http   # HTTP-режим, при нужде ставит curl
 ```
 
-Скрипт на POSIX sh. Без флага пакеты в образ не ставит: проверяет справку подкоманд, `tools list`, `toolsets`, `tools check` с маленьким `tools.toml`, фильтр `jq` в отдельном процессе и понятные ошибки `auth` и `serve` без Secret Service. С `--with-secret-service` ставит D-Bus, gnome-keyring и `secret-tool`, поднимает сессию с разблокированным хранилищем, входит с выдуманными учётными данными без проверки в сети (`auth login --no-verify`), проверяет `auth status`, `serve --status` и MCP-сессию через stdio (`initialize`, `tools/list`) и выходит (`auth logout`). С `--http` проверяет только HTTP-режим (и на macOS): запускает `serve --http` на `127.0.0.1:18769` с выдуманным файлом секрета и токенами чтения и записи, проверяет ошибки запуска (открытый файл секрета, токен вместо хеша, `--status` и `--dynamic-toolsets` вместе с `--http`), `/health`, `401` без токена и с чужим токеном, `403` для чужих `Host` и `Origin`, `413`, что токен чтения не видит и не вызывает инструменты записи, что секрет и токены не попадают в ответы и логи, пустой stdout и выход по SIGTERM. В сеть Huawei скрипт не ходит.
+Скрипт на POSIX sh. Без флага пакеты в образ не ставит: проверяет справку подкоманд, отказ `serve` с флагом прежней версии, `tools list` с разными профилями, `toolsets`, `tools check` с маленьким `tools.toml`, фильтр `jq` в отдельном процессе и понятные ошибки `auth` и `serve` без Secret Service. С `--with-secret-service` ставит D-Bus, gnome-keyring и `secret-tool`, поднимает сессию с разблокированным хранилищем, входит с выдуманными учётными данными без проверки в сети (`auth login --no-verify`), проверяет `auth status` и MCP-сессию через stdio (`initialize`, `tools/list`) с разными настройками профиля и выходит (`auth logout`). С `--http` проверяет только HTTP-режим (и на macOS): запускает `serve --http-config` на `127.0.0.1:18769` с выдуманным файлом секрета и токенами чтения и записи, проверяет ошибки запуска (открытый файл секрета, токен вместо хеша, нет региона, флаги прежних версий, профиль вместе с `--http-config`), `/health`, `401` без токена и с чужим токеном, `403` для чужих `Host` и `Origin`, `413`, что токен чтения не видит и не вызывает инструменты записи, что секрет и токены не попадают в ответы и логи, пустой stdout и выход по SIGTERM. В сеть Huawei скрипт не ходит.
 
-Образ Docker (`Dockerfile`, `compose.yaml`) в CI не собирается. Проверка локально: `docker build -t appgallery-connect-mcp .` (или `podman build`), затем `docker run` с файлом токенов и файлом секрета ([HTTP-режим и Docker](http.md#docker)).
+Образ Docker (`Dockerfile`, `compose.yaml`) в CI не собирается. Проверка локально: `docker build -t appgallery-connect-mcp .` (или `podman build`), затем `docker run` с файлом настроек и файлом секрета ([HTTP-режим и Docker](http.md#docker)).
 
 На macOS те же проверки без записи в Keychain — `scripts/ci/macos-smoke.sh <binary>`, на Windows — `scripts/ci/windows-smoke.ps1 <binary>` (с учётными данными во временном профиле Credential Manager и `connect` с поддельным `claude.cmd`).
 

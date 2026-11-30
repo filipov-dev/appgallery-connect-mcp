@@ -512,6 +512,7 @@ mod tests {
         let result = auth_status(
             &s.store,
             &s.repo,
+            None,
             Some(&checker),
             &mut ui,
             &StatusArgs {
@@ -530,7 +531,7 @@ mod tests {
 
         // Выход удаляет и секрет приложения.
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &checker, &mut ui, "work", false)
+        logout(&s.store, &s.repo, None, &checker, &mut ui, "work", false)
             .await
             .unwrap();
         assert!(s.store.get_app_secret("work", APP).is_err());

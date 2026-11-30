@@ -11,7 +11,7 @@
 //!
 //! Удаление языков, которых нет в каталоге, — только с `delete_missing_languages` и только
 //! на сервере с уровнем удаления: иначе отказ до любой записи с подсказкой
-//! `--allow-destructive`. Язык по умолчанию не удаляется.
+//! о правах. Язык по умолчанию не удаляется.
 //!
 //! Тело `languageInfo.update` содержит все известные поля языка (из каталога, остальные —
 //! текущие непустые значения AppGallery Connect): справочник не говорит, сохраняет ли
@@ -608,7 +608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_mode_asks_for_an_access_token_instead_of_flags() {
+    async fn http_mode_asks_for_an_access_token_instead_of_the_profile() {
         let server = MockServer::start().await;
         mount_app(&server).await;
         let dir = tempfile::tempdir().unwrap();
@@ -626,7 +626,7 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("server operator"), "{message}");
-        assert!(!message.contains("--allow-"), "{message}");
+        assert!(!message.contains("appgallery-connect-mcp ui"), "{message}");
 
         let mut write = context(&server, dir.path(), AccessLevel::Write);
         write.http = true;
@@ -637,13 +637,13 @@ mod tests {
             notes.contains("access token with the destructive level"),
             "{notes}"
         );
-        assert!(!notes.contains("--allow-"), "{notes}");
+        assert!(!notes.contains("appgallery-connect-mcp ui"), "{notes}");
         let mut run = args;
         run["dry_run"] = json!(false);
         let err = apply(&write, run).await.unwrap_err();
         let message = err.message();
         assert!(message.contains("server operator"), "{message}");
-        assert!(!message.contains("--allow-"), "{message}");
+        assert!(!message.contains("appgallery-connect-mcp ui"), "{message}");
         assert!(writes(&server).await.is_empty());
     }
 

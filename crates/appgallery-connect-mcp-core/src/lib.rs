@@ -11,7 +11,7 @@
 //! - [`files`] — политика локальных файлов ([`files::FilePolicy`]) и `save_to`;
 //! - [`response`] — результат инструмента из ответа API;
 //! - [`error`] — ошибки вызова с текстом для агента;
-//! - [`toolsets`] — наборы инструментов (`--toolsets`), наборы по умолчанию и инструменты
+//! - [`toolsets`] — наборы инструментов, наборы по умолчанию и инструменты
 //!   динамических наборов (`list_toolsets`, `enable_toolset`, `disable_toolset`);
 //! - [`jq`] — фильтр ответа `jq` (jaq) и его выполнение в отдельном процессе;
 //! - [`custom`] — пользовательские инструменты из `tools.toml`;
@@ -102,10 +102,10 @@ pub struct ServerOptions {
     /// Составные инструменты, из которых регистрируются подходящие по уровню доступа и
     /// набору. По умолчанию — [`composite::all`].
     pub composite_tools: Vec<CompositeTool>,
-    /// Режим динамических наборов (`serve --dynamic-toolsets` или `dynamic_toolsets = true`
-    /// в профиле, [`toolsets`]): при запуске регистрируются `list_toolsets`,
-    /// `enable_toolset`, `disable_toolset` и наборы из [`Self::toolsets`] (без них — ни
-    /// одного), остальные агент включает сам. Уровень доступа от этого не меняется.
+    /// Режим динамических наборов (`dynamic_toolsets = true` в профиле, [`toolsets`]): при
+    /// запуске регистрируются `list_toolsets`, `enable_toolset`, `disable_toolset` и наборы
+    /// из [`Self::toolsets`] (без них — ни одного), остальные агент включает сам. Уровень
+    /// доступа от этого не меняется.
     pub dynamic_toolsets: bool,
     /// Пользовательские инструменты из `tools.toml` ([`custom`]): наследуют уровень доступа
     /// и набор своей операции.
@@ -113,7 +113,7 @@ pub struct ServerOptions {
     /// Как выполняются фильтры `jq`. По умолчанию — в потоке этого процесса; `serve`
     /// использует отдельный процесс ([`JqRunner::subprocess`]).
     pub jq: JqRunner,
-    /// Дополнительные каталоги для файловых аргументов инструментов (`serve --allow-path`).
+    /// Дополнительные каталоги для файловых аргументов инструментов (`allow_path`).
     /// Вместе с рабочим и временным каталогом — корни [`files::FilePolicy`]; каталог должен
     /// существовать, иначе сервер не создаётся. В HTTP-режиме ([`Self::http`]) — единственные
     /// корни.
@@ -122,12 +122,12 @@ pub struct ServerOptions {
     /// регистрируются те, что доступны при [`Self::max_access`] ([`prompts::available`]).
     /// Если таких нет, capability `prompts` не объявляется.
     pub prompts: Vec<PromptDef>,
-    /// Сервер работает по HTTP на другой машине (`serve --http`): учётные данные и уровень
+    /// Сервер работает по HTTP на другой машине (`serve --http-config`): учётные данные и уровень
     /// доступа задаёт оператор сервера, а не пользователь агента. Локальные файлы — только
     /// [`Self::allowed_paths`] (рабочий и временный каталоги сервера к клиенту отношения не
     /// имеют); без них файлов нет, и составные инструменты с обязательным файловым аргументом
     /// не регистрируются. Инструкции для агента говорят об операторе сервера и каталогах на
-    /// сервере вместо флагов запуска, профиля и команд CLI.
+    /// сервере вместо профиля и команд CLI.
     pub http: bool,
 }
 
@@ -158,29 +158,9 @@ impl ServerOptions {
     }
 }
 
-/// Уровень доступа по флагам `--allow-write` и `--allow-destructive`: удаление подразумевает
-/// запись. Единое правило для `serve`, `connect` и профилей.
-pub fn access_from_flags(allow_write: bool, allow_destructive: bool) -> AccessLevel {
-    if allow_destructive {
-        AccessLevel::Destructive
-    } else if allow_write {
-        AccessLevel::Write
-    } else {
-        AccessLevel::Read
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn destructive_implies_write() {
-        assert_eq!(access_from_flags(false, false), AccessLevel::Read);
-        assert_eq!(access_from_flags(true, false), AccessLevel::Write);
-        assert_eq!(access_from_flags(false, true), AccessLevel::Destructive);
-        assert_eq!(access_from_flags(true, true), AccessLevel::Destructive);
-    }
 
     #[test]
     fn server_names_follow_the_profile() {

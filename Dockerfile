@@ -1,20 +1,21 @@
-# appgallery-connect-mcp в HTTP-режиме (serve --http).
+# appgallery-connect-mcp в HTTP-режиме (serve --http-config).
 #
 #   docker build -t appgallery-connect-mcp .
 #   docker run --rm -p 127.0.0.1:8769:8769 \
-#     -v "$PWD/tokens.toml:/etc/appgallery-connect-mcp/tokens.toml:ro" \
+#     -v "$PWD/http.toml:/etc/appgallery-connect-mcp/http.toml:ro" \
 #     -v "$PWD/secrets/agc-client-secret:/run/secrets/agc-client-secret:ro" \
-#     appgallery-connect-mcp \
-#     serve --http --listen 0.0.0.0:8769 --region cn \
-#       --access-tokens /etc/appgallery-connect-mcp/tokens.toml \
-#       --secret-file /run/secrets/agc-client-secret --client-id <CLIENT_ID>
+#     appgallery-connect-mcp
+#
+# Все настройки — в http.toml (пример — http.example.toml): его должен читать пользователь
+# контейнера (uid 10001). Файла по умолчанию в образе нет: без токенов доступа клиентов,
+# API-клиента и его региона сервер не запускается. В http.toml — только SHA-256 этих
+# токенов, клиенты MCP присылают сами токены в заголовке Authorization.
 #
 # Секрет API-клиента в образ не попадает: он монтируется файлом секрета
 # (/run/secrets/agc-client-secret) с правами 0600 или 0400, владелец — пользователь
-# контейнера (uid 10001). В файле — только секрет (идентификатор клиента — флагом
-# --client-id) или JSON {"client_id": "...", "client_secret": "..."} без --client-id.
-# Клиенты MCP приходят со своими токенами доступа в заголовке Authorization; в
-# tokens.toml — только SHA-256 этих токенов. Подробности — docs/http.md.
+# контейнера. В файле — только секрет (идентификатор клиента — в поле client_id) или JSON
+# {"client_id": "...", "client_secret": "..."} без поля client_id. Подробности —
+# docs/http.md.
 #
 # Бинарник собирается в Alpine статически (musl, без libdbus и OpenSSL), как бинарники
 # релизов. Итоговый образ — минимальный alpine: из пакетов только корневые сертификаты
@@ -60,9 +61,9 @@ RUN apk add --no-cache ca-certificates \
 COPY --from=build /usr/local/bin/appgallery-connect-mcp /usr/local/bin/appgallery-connect-mcp
 RUN /usr/local/bin/appgallery-connect-mcp --version
 
-# Непривилегированный пользователь; без --allow-path сервер файлов не пишет, образ можно
+# Непривилегированный пользователь; без allow_path сервер файлов не пишет, образ можно
 # запускать read-only. Каталога профилей в образе нет: учётные данные — только из файла
-# секрета, регион — обязательным флагом --region (по умолчанию он не подставляется).
+# секрета, регион — из поля region.
 USER 10001:10001
 EXPOSE 8769
 
@@ -70,9 +71,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:8769/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/appgallery-connect-mcp"]
-# Регион кабинета у каждого свой, а по умолчанию он не подставляется, поэтому команды
-# сервера по умолчанию нет: без аргументов образ печатает справку serve. Команду с
-# --region передают при запуске (пример — в начале файла, compose.yaml). Внутри контейнера
-# слушаем все интерфейсы; на хосте публикуйте порт только на loopback
-# (-p 127.0.0.1:8769:8769) или за TLS reverse proxy.
-CMD ["serve", "--help"]
+# Внутри контейнера сервер должен слушать все интерфейсы (listen = "0.0.0.0:8769" в
+# http.toml); на хосте публикуйте порт только на loopback (-p 127.0.0.1:8769:8769) или за
+# TLS reverse proxy.
+CMD ["serve", "--http-config", "/etc/appgallery-connect-mcp/http.toml"]

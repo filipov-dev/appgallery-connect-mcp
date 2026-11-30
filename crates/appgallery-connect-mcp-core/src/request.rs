@@ -20,7 +20,7 @@
 //! - операции с `callable = false` (получение токена, шаги загрузки Upload Management API) и
 //!   их закрытые каталоги отклоняются при любом методе ([`routes::blocked_operation`]);
 //! - уровень доступа — по операции, которой соответствует путь ([`routes::route`]), иначе по
-//!   методу; запрос выше уровня сервера отклоняется с названием нужного флага. Наборы
+//!   методу; запрос выше уровня сервера отклоняется с подсказкой, что его разрешает. Наборы
 //!   инструментов `api_request` не ограничивают;
 //! - конверт результата — конверт совпавшей операции ([`ResultCheck::Envelope`]), иначе
 //!   определяется по телу ([`ResultCheck::Detect`]);
@@ -135,7 +135,7 @@ pub fn api_request_tool(max_access: AccessLevel, http: bool) -> Tool {
         if http {
             "a hint to ask for an access token with that level"
         } else {
-            "the flag that enables them"
+            "a hint about the access of the server's profile"
         },
     );
     let mut tool = Tool::new(API_REQUEST_TOOL, description, Arc::new(schema));
@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn http_mode_asks_for_an_access_token_instead_of_flags() {
+    fn http_mode_asks_for_an_access_token_instead_of_the_profile() {
         let submit = json!({"method": "POST", "path": "/api/publish/v2/app-submit"});
         let message = prepare(&args(submit.clone()), AccessLevel::Write, true)
             .unwrap_err()
@@ -571,13 +571,13 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("server operator"), "{message}");
-        assert!(!message.contains("--allow-"), "{message}");
+        assert!(!message.contains("appgallery-connect-mcp ui"), "{message}");
         assert!(prepare(&args(submit), AccessLevel::Destructive, true).is_ok());
 
         let description = api_request_tool(AccessLevel::Read, true)
             .description
             .unwrap();
-        assert!(!description.contains("flag"), "{description}");
+        assert!(!description.contains("server's profile"), "{description}");
         assert!(description.contains("access token"), "{description}");
     }
 

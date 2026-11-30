@@ -13,12 +13,13 @@ use clap::Args;
 #[derive(Debug, Args)]
 #[command(after_help = "\
 READ, WRITE and DESTRUCTIVE count the tools of each access level, including composite tools \
-(several API calls for one task). A read-only server registers the READ tools of its \
-toolsets, --allow-write adds the WRITE tools and --allow-destructive the DESTRUCTIVE ones. \
-DEFAULT marks the toolsets enabled without --toolsets; `--toolsets all` enables every \
-toolset. With --dynamic-toolsets the server starts with the toolsets of --toolsets (or none) \
-and the agent enables more with `enable_toolset`. Custom tools from tools.toml belong to the \
-toolset of their operation and are listed by `tools list`.")]
+(several API calls for one task). A read-only profile registers the READ tools of its \
+toolsets, write access also the WRITE tools, and destructive access all of them. DEFAULT marks \
+the toolsets enabled when nothing is chosen in the settings and toolsets on demand are off. \
+Choose the access and toolsets with `appgallery-connect-mcp ui` (tab 2, Settings); in HTTP \
+mode, in the HTTP config file. `api_search` and `api_request` are always registered and are \
+not counted. Custom tools from tools.toml belong to the toolset of their operation and are \
+listed by `tools list`.")]
 pub struct ToolsetsArgs {}
 
 pub fn run(_args: ToolsetsArgs) -> anyhow::Result<()> {

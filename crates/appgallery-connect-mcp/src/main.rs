@@ -2,7 +2,7 @@
 //!
 //! Подкоманды: `auth` (учётные данные API-клиентов и профили), `key exec` (учётные данные
 //! профиля временным файлом для другой команды), `connect` (регистрация сервера в
-//! MCP-клиенте), `serve` (MCP-сервер через stdio), `call` (вызов инструмента из консоли),
+//! MCP-клиенте), `serve` (MCP-сервер через stdio или HTTP), `call` (вызов инструмента из консоли),
 //! `ui` (TUI профилей), `tools` (инструменты сервера и `tools.toml`), `toolsets` (наборы) и
 //! скрытая `jq-worker` (фильтр `jq` для `serve`).
 //!
@@ -20,6 +20,7 @@ mod verify;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use mcp_kit::removed::{self, Parsed};
 
 use crate::cli::auth::AuthCommand;
 use crate::cli::key::KeyCommand;
@@ -43,8 +44,8 @@ enum Command {
     /// Pass the API client credentials of a profile to other tools (Gradle, fastlane).
     #[command(subcommand)]
     Key(KeyCommand),
-    /// Run the MCP server over stdio with the API client or user sign-in of a profile, with
-    /// the access of the profile (read-only by default).
+    /// Run the MCP server over stdio with the settings of the profile, or over HTTP with a
+    /// config file.
     Serve(ServeArgs),
     /// Call a tool of the server from the console, with the access of the profile; without
     /// a tool, list the tools.
@@ -52,18 +53,18 @@ enum Command {
     /// Register the server in an MCP client (Claude Code or Codex) for a profile.
     ///
     /// Stores the API client of the profile in the system keychain (as `auth login`) unless
-    /// it already has working credentials, saves the settings in the profile (the access only
-    /// when access flags are given) and adds `appgallery-connect-mcp serve --profile <name>
-    /// ...` without access flags to the client config. The client secret never gets into the
-    /// client config.
+    /// it already has working credentials, saves the profile (its settings, if it exists, do
+    /// not change) and adds `appgallery-connect-mcp serve --profile <name>` to the client
+    /// config. The client secret never gets into the client config.
     Connect(cli::connect::ConnectArgs),
-    /// List the tools the server registers and check custom tools (tools.toml).
+    /// List the tools the server registers for a profile; check custom tools.
     #[command(subcommand)]
     Tools(ToolsCommand),
     /// List the toolsets and the number of tools in each by access level.
     Toolsets(ToolsetsArgs),
-    /// Interactive view of the profiles: settings, access and its approval, registrations in
-    /// MCP clients, what the API client can do, and the tools.
+    /// View the profiles and change their settings: access and its approval, toolsets,
+    /// custom tools and limits; also registrations in MCP clients, what the API client can
+    /// do, and the tools.
     Ui(cli::tui::UiArgs),
     /// Internal: evaluate one `jq` filter for `serve` (JSON on stdin and stdout).
     #[command(name = "jq-worker", hide = true)]
@@ -102,7 +103,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // Регистрации прежних версий запускают `serve` с удалёнными флагами: агент получает
+    // сервер, который объясняет, что исправить, а человек — сообщение в терминале.
+    let cli = match removed::parse::<Cli>(clients::EXE_STEM) {
+        Parsed::Cli(cli) => cli,
+        Parsed::Removed(removed) => return removed.report().await,
+    };
     match run(cli).await {
         Ok(code) => code,
         Err(err) => {
@@ -478,59 +484,121 @@ mod tests {
     }
 
     #[test]
-    fn parses_serve_command() {
-        let cli = Cli::try_parse_from([
-            "appgallery-connect-mcp",
-            "serve",
-            "--profile",
-            "work",
-            "--allow-write",
-            "--toolsets",
-            "apps,listing",
-            "--dynamic-toolsets",
-            "--allow-path",
-            "/tmp/builds",
-            "--tools-file",
-            "project-tools.toml",
-        ])
-        .unwrap();
-        let Command::Serve(args) = cli.command else {
-            panic!("expected serve");
-        };
-        assert_eq!(args.profile.profile, "work");
-        assert!(args.allow_write && !args.allow_destructive && args.dynamic_toolsets);
-        assert_eq!(args.toolsets, ["apps", "listing"]);
-        assert_eq!(args.allow_path, [std::path::PathBuf::from("/tmp/builds")]);
-        assert_eq!(
-            args.tools_file,
-            [std::path::PathBuf::from("project-tools.toml")]
-        );
+    fn server_settings_are_not_arguments() {
+        // Параметры команд, которые запускают сервер или читают его настройки.
+        let known: [(&[&str], &[&str]); 8] = [
+            (&["serve"], &["profile", "http_config", "help"]),
+            (
+                &["call"],
+                &[
+                    "profile", "tool", "params", "args", "schema", "yes", "raw", "help",
+                ],
+            ),
+            (&["tools", "list"], &["profile", "help"]),
+            (&["tools", "check"], &["profile", "help"]),
+            (&["toolsets"], &["help"]),
+            (&["ui"], &["help"]),
+            (&["auth", "status"], &["profile", "check", "help"]),
+            (&["auth", "logout"], &["profile", "forget", "help"]),
+        ];
+        let mut cli = Cli::command();
+        cli.build();
+        for (path, expected) in known {
+            let command = path
+                .iter()
+                .fold(&cli, |command, name| command.find_subcommand(name).unwrap());
+            let mut args: Vec<&str> = command
+                .get_arguments()
+                .map(|arg| arg.get_id().as_str())
+                .collect();
+            let mut expected = expected.to_vec();
+            args.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(args, expected, "{path:?}");
+        }
     }
 
     #[test]
-    fn parses_tools_and_toolsets_commands() {
-        let cli = Cli::try_parse_from([
-            "appgallery-connect-mcp",
-            "tools",
-            "list",
-            "--allow-destructive",
-            "--toolsets",
-            "all",
-            "--dynamic-toolsets",
-            "--tools-file",
-            "a.toml",
-        ])
-        .unwrap();
-        let Command::Tools(ToolsCommand::List(args)) = cli.command else {
-            panic!("expected tools list");
+    fn help_has_no_removed_flags() {
+        fn check(command: &mut clap::Command) {
+            let help = command.render_long_help().to_string();
+            for flag in [
+                "--allow-",
+                "--toolsets",
+                "dynamic-toolsets",
+                "--tools-file",
+                "--timeout",
+                "--max-re",
+                "--log-level",
+                "--status",
+                "--http ",
+                "--http)",
+                "--listen",
+                "--access-tokens",
+                "without access flags",
+            ] {
+                assert!(!help.contains(flag), "{flag} in `{}`", command.get_name());
+            }
+            for subcommand in command.get_subcommands_mut() {
+                check(subcommand);
+            }
+        }
+        check(&mut Cli::command());
+    }
+
+    #[test]
+    fn old_registrations_are_recognized_before_anything_else() {
+        let removed = |args: &[&str]| {
+            let args: Vec<_> = ["appgallery-connect-mcp"]
+                .iter()
+                .chain(args)
+                .map(std::ffi::OsString::from)
+                .collect();
+            matches!(
+                removed::parse_from::<Cli>(clients::EXE_STEM, &args, false),
+                Ok(Parsed::Removed(_))
+            )
         };
-        assert!(args.allow_destructive && args.dynamic_toolsets);
-        assert_eq!(args.toolsets, ["all"]);
-        assert_eq!(args.files.tools_file.len(), 1);
-        let cli = Cli::try_parse_from(["appgallery-connect-mcp", "tools", "check"]).unwrap();
+        assert!(removed(&["serve", "--profile", "ci", "--allow-write"]));
+        assert!(removed(&["serve", "--profile", "ci", "--dynamic-toolsets"]));
+        assert!(removed(&["serve", "--http", "--access-tokens", "t.toml"]));
+        assert!(!removed(&["serve", "--profile", "ci"]));
+        assert!(!removed(&["jq-worker"]));
+        // У `auth login` и `connect` свои параметры входа.
+        assert!(!removed(&[
+            "connect",
+            "codex",
+            "--region",
+            "de",
+            "--client-id",
+            "1",
+            "--secret-file",
+            "secret.txt",
+        ]));
+    }
+
+    #[test]
+    fn parses_serve_tools_and_toolsets_commands() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["appgallery-connect-mcp"], args].concat()).map(|cli| cli.command)
+        };
+        let Ok(Command::Serve(args)) = parse(&["serve", "--profile", "work"]) else {
+            panic!("expected serve");
+        };
+        assert_eq!(args.profile.as_deref(), Some("work"));
+        assert_eq!(args.http_config, None);
+        let Ok(Command::Serve(args)) = parse(&["serve", "--http-config", "http.toml"]) else {
+            panic!("expected serve");
+        };
+        assert_eq!(args.http_config, Some("http.toml".into()));
+
         assert!(matches!(
-            cli.command,
-            Command::Tools(ToolsCommand::Check(_))
+            parse(&["tools", "list", "--profile", "work"]),
+            Ok(Command::Tools(ToolsCommand::List(args))) if args.profile.profile == "work"
+        ));
+        assert!(matches!(
+            parse(&["tools", "check", "--profile", "work"]),
+            Ok(Command::Tools(ToolsCommand::Check(args))) if args.profile.profile == "work"
         ));
         let cli = Cli::try_parse_from(["appgallery-connect-mcp", "toolsets"]).unwrap();
         assert!(matches!(cli.command, Command::Toolsets(_)));
@@ -559,14 +627,6 @@ mod tests {
             "--secret-stdin",
             "--default-app",
             "100000001",
-            "--allow-destructive",
-            "--toolsets",
-            "apps,releases",
-            "--no-dynamic-toolsets",
-            "--allow-path",
-            "/srv/a",
-            "--allow-path",
-            "/srv/b",
             "--dry-run",
             "--force",
             "-y",
@@ -581,9 +641,7 @@ mod tests {
         assert_eq!(args.region, Some(Region::De));
         assert_eq!(args.client_id.as_deref(), Some("123"));
         assert_eq!(args.default_apps, ["100000001"]);
-        assert_eq!(args.toolsets, ["apps", "releases"]);
-        assert_eq!(args.allow_paths.len(), 2);
-        assert!(args.secret_stdin && args.allow_destructive && args.no_dynamic_toolsets);
+        assert!(args.secret_stdin);
         assert!(args.dry_run && args.force && args.yes);
 
         let cli = Cli::try_parse_from(["appgallery-connect-mcp", "connect", "codex"]).unwrap();

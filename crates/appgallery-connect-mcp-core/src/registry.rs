@@ -4,8 +4,8 @@
 //! инструментов ([`ServerOptions::composite_tools`]) с учётом [`ServerOptions`]:
 //! инструменты выше `max_access` и вне включённых наборов не регистрируются, поэтому не
 //! видны в `tools/list` и не вызываются. Для незарегистрированных, но известных
-//! инструментов [`ToolRegistry::unavailable_reason`] объясняет, какой флаг или набор их
-//! включает.
+//! инструментов [`ToolRegistry::unavailable_reason`] объясняет, какие права или набор
+//! нужны.
 //!
 //! Схема аргументов инструмента операции — `input_schema` операции и аргумент ядра
 //! `save_to` у операций, в ответе которых временная ссылка на файл или содержимое файла
@@ -118,7 +118,7 @@ pub struct ToolRegistry {
     /// инструменты с обязательным файловым аргументом не регистрируются.
     local_files: bool,
     /// HTTP-режим ([`ServerOptions::http`]): уровень доступа задаёт токен клиента, и
-    /// подсказки говорят об операторе сервера, а не о флагах запуска.
+    /// подсказки говорят об операторе сервера, а не о профиле.
     http: bool,
 }
 
@@ -289,7 +289,7 @@ impl ToolRegistry {
         self.max_access
     }
 
-    /// HTTP-режим: уровень доступа задаёт токен клиента, а не флаги перезапуска.
+    /// HTTP-режим: уровень доступа задаёт токен клиента, а не профиль.
     pub fn http(&self) -> bool {
         self.http
     }
@@ -369,8 +369,8 @@ impl ToolRegistry {
         {
             return Some(format!(
                 "tool `{name}` is disabled: it reads or writes files, and this server runs \
-                 remotely over HTTP without a file directory. Ask the server operator to start \
-                 it with --allow-path <dir> if files are needed"
+                 remotely over HTTP without a file directory. Ask the server operator to add \
+                 a directory to `allow_path` in the HTTP config file if files are needed"
             ));
         }
         if !self.toolset_enabled(toolset) {
@@ -380,9 +380,15 @@ impl ToolRegistry {
                      `{ENABLE_TOOLSET_TOOL}` with `toolset: \"{toolset}\"` first"
                 ));
             }
+            let fix = if self.http {
+                "only the server operator can enable it, in the HTTP config file of the server"
+            } else {
+                "the user can enable it for the server's profile in `appgallery-connect-mcp ui` \
+                 and restart the MCP client"
+            };
             return Some(format!(
-                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled; ask the user \
-                 to restart the server with `{toolset}` added to --toolsets (enabled: {})",
+                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled (enabled: \
+                 {}); {fix}",
                 self.toolsets.join(", "),
             ));
         }
@@ -553,14 +559,13 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Как пользователь включает уровень `access` в stdio: права — настройка профиля (флаги
-/// регистрации их не расширяют), на macOS повышение ещё и одобряется Touch ID. Фраза
-/// продолжает «ask the user to …».
+/// Как пользователь включает уровень `access` в stdio: права — настройка профиля, на macOS
+/// повышение ещё и одобряется Touch ID. Фраза продолжает «ask the user to …».
 fn profile_access_step(access: AccessLevel) -> String {
     match access {
         AccessLevel::Read => "keep the read-only access".to_owned(),
         level => format!(
-            "allow {} access for the server's profile with `appgallery-connect-mcp ui` and \
+            "allow {} access for the server's profile in `appgallery-connect-mcp ui` and \
              restart the MCP client",
             access_name(level)
         ),
@@ -609,7 +614,7 @@ pub fn access_action(access: AccessLevel, http: bool) -> String {
 pub const FILE_ARGUMENTS: &[&str] = &["file", "dir", "save_to"];
 
 /// Нужны ли составному инструменту локальные файлы: среди обязательных аргументов схемы
-/// есть файловый ([`FILE_ARGUMENTS`]). Без локальных файлов (HTTP-режим без `--allow-path`)
+/// есть файловый ([`FILE_ARGUMENTS`]). Без локальных файлов (HTTP-режим без `allow_path`)
 /// такой инструмент не регистрируется: вызвать его всё равно нельзя.
 pub fn requires_local_files(tool: &CompositeTool) -> bool {
     (tool.input_schema)()
@@ -816,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_reasons_name_the_flag_or_toolset() {
+    fn unavailable_reasons_say_what_enables_the_tool() {
         let read = ToolRegistry::new(&options(AccessLevel::Read, all())).unwrap();
         let reason = read.unavailable_reason("update_app_info").unwrap();
         assert!(reason.contains("write access"), "{reason}");
@@ -828,10 +833,8 @@ mod tests {
         let products = ToolRegistry::new(&options(AccessLevel::Read, Some(&["products"]))).unwrap();
         let reason = products.unavailable_reason("list_reviews").unwrap();
         assert!(reason.contains("toolset `reviews`"), "{reason}");
-        assert!(
-            reason.contains("--toolsets (enabled: products)"),
-            "{reason}"
-        );
+        assert!(reason.contains("(enabled: products)"), "{reason}");
+        assert!(reason.contains("`appgallery-connect-mcp ui`"), "{reason}");
     }
 
     #[test]
@@ -868,7 +871,7 @@ mod tests {
         assert!(remote.iter().any(|n| n == "release_status"));
         let registry = ToolRegistry::new(&http).unwrap();
         let reason = registry.unavailable_reason("package_upload").unwrap();
-        assert!(reason.contains("--allow-path"), "{reason}");
+        assert!(reason.contains("`allow_path`"), "{reason}");
 
         let with_dir = ServerOptions {
             allowed_paths: vec![std::env::temp_dir()],
@@ -877,15 +880,18 @@ mod tests {
         assert!(with_dir.local_files());
         assert!(names(&with_dir).iter().any(|n| n == "package_upload"));
 
-        // Уровень доступа в HTTP-режиме даёт токен оператора, а не флаг запуска.
+        // Уровень доступа в HTTP-режиме даёт токен оператора, набор включает оператор.
         let read = ToolRegistry::new(&ServerOptions {
             max_access: AccessLevel::Read,
+            toolsets: Some(vec!["apps".into()]),
             ..http
         })
         .unwrap();
-        let reason = read.unavailable_reason("update_app_info").unwrap();
-        assert!(reason.contains("server operator"), "{reason}");
-        assert!(!reason.contains("--allow-write"), "{reason}");
+        for tool in ["update_app_info", "list_reviews"] {
+            let reason = read.unavailable_reason(tool).unwrap();
+            assert!(reason.contains("server operator"), "{reason}");
+            assert!(!reason.contains("appgallery-connect-mcp ui"), "{reason}");
+        }
     }
 
     #[test]

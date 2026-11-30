@@ -1,6 +1,6 @@
 # Установка и обновление
 
-`appgallery-connect-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI для настройки (`connect`, `auth`, `tools`, `toolsets`). Готовые сборки есть для macOS, Linux и Windows.
+`appgallery-connect-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI для настройки (`connect`, `auth`, `key exec`, `call`, `ui`, `toolsets`, `tools`). Готовые сборки есть для macOS, Linux и Windows.
 
 ## Платформы
 
@@ -73,7 +73,7 @@ brew update && brew upgrade filipov-dev/tap/appgallery-connect-mcp
 brew uninstall filipov-dev/tap/appgallery-connect-mcp
 ```
 
-`connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник. Если запускать его как `appgallery-connect-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/appgallery-connect-mcp`, которая переживает `brew upgrade`. Если в записи клиента путь внутри `Cellar` (с номером версии), после обновления повторите `connect`.
+На macOS `connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `appgallery-connect-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/appgallery-connect-mcp`, и после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `appgallery-connect-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v appgallery-connect-mcp`.
 
 ## Готовый архив
 
@@ -171,14 +171,14 @@ cargo install --path crates/appgallery-connect-mcp
 ```bash
 appgallery-connect-mcp --version
 appgallery-connect-mcp toolsets          # наборы инструментов; учётные данные и сеть не нужны
-appgallery-connect-mcp tools list        # инструменты, которые зарегистрирует serve с настройками по умолчанию
+appgallery-connect-mcp tools list        # инструменты, которые зарегистрирует serve с профилем default
 ```
 
 После сохранения учётных данных:
 
 ```bash
-appgallery-connect-mcp auth status --check   # учётные данные в хранилище и получение access token
-appgallery-connect-mcp serve --status        # с какими настройками запустится сервер (без сети)
+appgallery-connect-mcp auth status           # учётные данные и настройки сервера (без сети)
+appgallery-connect-mcp auth status --check   # то же и получение access token
 ```
 
 ## Первое подключение
@@ -188,6 +188,6 @@ appgallery-connect-mcp serve --status        # с какими настройк�
 ## Удаление
 
 1. Отключите сервер в клиентах: `claude mcp remove --scope user appgallery` (или `agc-<профиль>`), таблица `[mcp_servers.appgallery]` в `~/.codex/config.toml` или запись в конфигурации другого клиента.
-2. Удалите учётные данные и настройки профилей: `appgallery-connect-mcp auth logout --profile <профиль>` для каждого профиля.
+2. Удалите одобрения прав, учётные данные и настройки профилей: `appgallery-connect-mcp auth logout --profile <профиль>` для каждого профиля.
 3. Удалите API-клиент в AppGallery Connect, если он больше не нужен ([Отзыв доступа](api-client.md#отзыв-доступа)).
 4. Удалите бинарник (`brew uninstall filipov-dev/tap/appgallery-connect-mcp` или файл из `PATH`) и, если осталась, папку `~/.config/appgallery-connect-mcp`.

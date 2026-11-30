@@ -3,13 +3,12 @@
 //!
 //! Один профиль — один API-клиент одного кабинета AppGallery Connect. В файле профилей нет
 //! ни секрета, ни идентификатора клиента: только регион, приложения по умолчанию,
-//! права профиля (уровень доступа и каталоги `allow_path`: флаги `serve` их только сужают,
-//! на macOS они ещё и сверяются с одобренными, см. [`mcp_kit::approval`]), наборы
-//! инструментов и список проектов, для которых в хранилище
-//! лежат API-клиенты уровня проекта (вторые учётные данные того же профиля, запись
-//! `<профиль>/project/<projectId>`; хранилище не умеет перечислять записи) и список
-//! приложений с секретом приложения в хранилище (запись `<профиль>/app/<appId>`: подпись
-//! серверных API покупок в приложении).
+//! настройки сервера ([`ProfileSettings::config`]: права, наборы, файлы пользовательских
+//! инструментов и параметры запуска; их меняет только `appgallery-connect-mcp ui`), список
+//! проектов, для которых в хранилище лежат API-клиенты уровня проекта (вторые учётные
+//! данные того же профиля, запись `<профиль>/project/<projectId>`; хранилище не умеет
+//! перечислять записи) и список приложений с секретом приложения в хранилище (запись
+//! `<профиль>/app/<appId>`: подпись серверных API покупок в приложении).
 //!
 //! Профиль может работать и от имени пользователя (режим OAuth-клиента, `type = "oauth"`):
 //! тогда в хранилище лежит вход пользователя (запись `<профиль>/oauth`: OAuth-клиент и
@@ -24,10 +23,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use appgallery_connect_api::user_oauth::validate_team_id;
 use appgallery_connect_api::{
-    ApiClient, ApiClientCredentials, AppCredentials, ClientConfig, CredentialStore, KeyringStore,
+    ApiClientCredentials, AppCredentials, ClientConfig, CredentialStore, KeyringStore,
     OAuthCredentials, OAuthSession, ProjectCredentials, Region, StoreError,
 };
 use mcp_kit::ProfileAccess;
+use mcp_kit::settings::{Limits, ProfileConfig};
 use serde::{Deserialize, Serialize};
 
 /// Переменная окружения, которая переопределяет каталог конфигурации (нужна для тестов).
@@ -98,19 +98,30 @@ pub struct ProfileSettings {
     /// MCP-клиент, в котором `connect` зарегистрировал профиль (`claude-code`, `codex`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
-    /// Разрешены операции записи (`serve --allow-write` только сужает).
+    /// Разрешены операции записи.
     pub allow_write: bool,
-    /// Разрешены операции уровня удаления (`serve --allow-destructive` только сужает).
+    /// Разрешены операции уровня удаления (подразумевает запись).
     pub allow_destructive: bool,
-    /// Дополнительные каталоги для локальных файлов инструментов (`serve --allow-path`
-    /// только сужает их). Абсолютные пути.
+    /// Дополнительные каталоги для локальных файлов инструментов. Абсолютные пути.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_path: Vec<PathBuf>,
-    /// Включённые наборы инструментов (`serve --toolsets`); пустой список — набор по умолчанию.
+    /// Включённые наборы инструментов; пустой список — наборы по умолчанию.
     pub toolsets: Vec<String>,
-    /// Наборы инструментов включаются агентом по запросу (`serve --dynamic-toolsets`).
+    /// Наборы инструментов включаются агентом по запросу.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_toolsets: bool,
+    /// Файлы пользовательских инструментов, кроме `tools.toml`. Абсолютные пути.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools_file: Vec<PathBuf>,
+    /// Таймаут одного запроса к API, секунды.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Предел ответа агенту, байт.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
+    /// Уровень или фильтр логов.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
     /// Проекты с API-клиентом уровня проекта в хранилище (`auth project add`), по
     /// порядку. Только идентификаторы проектов: учётные данные — в хранилище.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -122,15 +133,19 @@ pub struct ProfileSettings {
 }
 
 impl ProfileSettings {
-    /// Действующее разрешение на запись: удаление подразумевает запись.
-    pub fn writes_allowed(&self) -> bool {
-        self.allow_write || self.allow_destructive
+    /// Новый профиль (`connect`, `auth login`): только чтение, наборы включает агент по
+    /// запросу.
+    pub fn new_profile() -> Self {
+        Self {
+            dynamic_toolsets: true,
+            ..Self::default()
+        }
     }
 
-    /// Приводит флаги доступа к действующему уровню (`allow_destructive` включает
-    /// `allow_write`), а список проектов — к порядку без повторов.
+    /// Приводит права к действующему уровню (`allow_destructive` включает `allow_write`), а
+    /// списки проектов и приложений — к порядку без повторов.
     pub fn normalized(mut self) -> Self {
-        self.allow_write = self.writes_allowed();
+        self.allow_write |= self.allow_destructive;
         self.projects.sort();
         self.projects.dedup();
         self.app_secrets.sort();
@@ -138,19 +153,42 @@ impl ProfileSettings {
         self
     }
 
-    /// Права профиля: уровень доступа и каталоги. Флаги `serve` их только сужают, на macOS
-    /// они ещё и сверяются с одобренными (см. [`mcp_kit::approval`]).
-    pub fn access(&self) -> ProfileAccess {
-        ProfileAccess::new(
-            mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
-            self.allow_path.clone(),
-        )
+    /// Настройки сервера. Права на macOS действуют в пределах одобренных
+    /// (см. [`mcp_kit::approval`]).
+    pub fn config(&self) -> ProfileConfig {
+        ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
+                self.allow_path.clone(),
+            ),
+            toolsets: self.toolsets.clone(),
+            dynamic_toolsets: self.dynamic_toolsets,
+            tools_file: self.tools_file.clone(),
+            limits: Limits {
+                timeout: self.timeout,
+                max_response_bytes: self.max_response_bytes,
+                log_level: self.log_level.clone(),
+            },
+        }
     }
 
-    /// Записывает права в настройки.
-    pub fn set_access(&mut self, access: &ProfileAccess) {
+    /// Записывает настройки сервера. Регион, приложения и данные входа не меняются.
+    pub fn set_config(&mut self, config: &ProfileConfig) {
+        let ProfileConfig {
+            access,
+            toolsets,
+            dynamic_toolsets,
+            tools_file,
+            limits,
+        } = config.clone();
         (self.allow_write, self.allow_destructive) = access.level.to_flags();
-        self.allow_path = access.allow_path.clone();
+        self.allow_path = access.allow_path;
+        self.toolsets = toolsets;
+        self.dynamic_toolsets = dynamic_toolsets;
+        self.tools_file = tools_file;
+        self.timeout = limits.timeout;
+        self.max_response_bytes = limits.max_response_bytes;
+        self.log_level = limits.log_level;
     }
 }
 
@@ -278,12 +316,18 @@ impl ProfileRepo {
         Ok(self.load()?.profiles.remove(name))
     }
 
+    /// Настройки профиля; если его нет в файле — по умолчанию (только чтение).
+    pub fn settings(&self, name: &str) -> anyhow::Result<ProfileSettings> {
+        validate_profile_name(name)?;
+        Ok(self.get(name)?.unwrap_or_default())
+    }
+
     /// Все профили файла, по имени.
     pub fn list(&self) -> anyhow::Result<BTreeMap<String, ProfileSettings>> {
         Ok(self.load()?.profiles)
     }
 
-    /// Создаёт или заменяет профиль. Флаги доступа сохраняются нормализованными
+    /// Создаёт или заменяет профиль. Права сохраняются нормализованными
     /// (см. [`ProfileSettings::normalized`]).
     pub fn upsert(&self, name: &str, settings: ProfileSettings) -> anyhow::Result<()> {
         validate_profile_name(name)?;
@@ -353,9 +397,6 @@ pub enum ProfileAuth {
 
 /// Профиль, готовый к работе: настройки и учётные данные (API-клиент или вход
 /// пользователя). `Debug` учётных данных скрыт.
-// Загрузку профиля целиком используют будущие `serve` и `connect`; `auth status` проверяет
-// части профиля по отдельности, чтобы показать каждую проблему.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub name: String,
@@ -373,7 +414,6 @@ pub struct Profile {
     pub app_problems: Vec<String>,
 }
 
-#[allow(dead_code)]
 impl Profile {
     /// Настройки клиента API для региона и учётных данных профиля.
     pub fn client_config(&self) -> ClientConfig {
@@ -395,23 +435,16 @@ impl Profile {
         config.profile = Some(self.name.clone());
         config
     }
-
-    /// Клиент AppGallery Connect API профиля. Токен получается при первом запросе.
-    pub fn api_client(&self) -> anyhow::Result<ApiClient> {
-        ApiClient::new(self.client_config()).context("cannot create the AppGallery Connect client")
-    }
 }
 
-/// Загружает профиль: настройки из `profiles.toml` (если есть) и учётные данные из
-/// системного хранилища. Отсутствие учётных данных — понятная ошибка с подсказкой.
-#[allow(dead_code)]
+/// Загружает из системного хранилища учётные данные профиля с уже прочитанными настройками
+/// (см. [`ProfileRepo::settings`]): так права и учётные данные сервера относятся к одной
+/// и той же версии файла. Отсутствие учётных данных — понятная ошибка с подсказкой.
 pub fn load_profile_with(
-    repo: &ProfileRepo,
+    settings: ProfileSettings,
     store: &dyn CredentialStore,
     name: &str,
 ) -> anyhow::Result<Profile> {
-    validate_profile_name(name)?;
-    let settings = repo.get(name)?.unwrap_or_default();
     let auth = match settings.kind {
         ProfileKind::ApiClient => match store.get(name) {
             Ok(credentials) => ProfileAuth::ApiClient(credentials),
@@ -559,10 +592,14 @@ pub fn load_projects(
 
 #[cfg(test)]
 mod tests {
-    use appgallery_connect_api::MemoryStore;
+    use appgallery_connect_api::{ApiClient, MemoryStore};
 
     use super::*;
     use crate::testing::credentials;
+
+    fn load(repo: &ProfileRepo, store: &MemoryStore, name: &str) -> anyhow::Result<Profile> {
+        load_profile_with(repo.settings(name)?, store, name)
+    }
 
     fn sample() -> ProfileSettings {
         ProfileSettings {
@@ -577,32 +614,104 @@ mod tests {
             allow_path: vec![],
             toolsets: vec!["apps".into(), "releases".into()],
             dynamic_toolsets: true,
+            tools_file: vec![],
+            timeout: None,
+            max_response_bytes: None,
+            log_level: None,
             projects: vec!["100".into()],
             app_secrets: vec!["100000001".into()],
         }
     }
 
     #[test]
-    fn access_round_trip() {
+    fn config_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
         let mut settings = sample();
-        assert_eq!(settings.access().level, mcp_kit::AccessLevel::Write);
-        let root = dir.path().join("files");
-        settings.set_access(&ProfileAccess::new(
-            mcp_kit::AccessLevel::Destructive,
-            vec![root.clone()],
-        ));
+        assert_eq!(settings.config().access.level, mcp_kit::AccessLevel::Write);
+        let config = ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::Destructive,
+                vec![dir.path().join("files")],
+            ),
+            toolsets: vec!["reviews".into()],
+            dynamic_toolsets: false,
+            tools_file: vec![dir.path().join("my-tools.toml")],
+            limits: Limits {
+                timeout: Some(15),
+                max_response_bytes: Some(4096),
+                log_level: Some("appgallery_connect_mcp=debug".into()),
+            },
+        };
+        settings.set_config(&config);
         assert!(settings.allow_write && settings.allow_destructive);
         repo.upsert("work", settings.clone()).unwrap();
         let text = fs::read_to_string(repo.path()).unwrap();
-        assert!(text.contains("allow_path = ["), "{text}");
+        for field in [
+            "allow_path = [",
+            "tools_file = [",
+            "timeout = 15",
+            "max_response_bytes = 4096",
+            "log_level = \"appgallery_connect_mcp=debug\"",
+        ] {
+            assert!(text.contains(field), "{field}: {text}");
+        }
         let loaded = repo.get("work").unwrap().unwrap();
-        assert_eq!(loaded.access().allow_path, vec![root]);
-        assert_eq!(loaded, settings.clone().normalized());
-        settings.set_access(&ProfileAccess::read_only());
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        assert!(settings.allow_path.is_empty());
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.config(), config);
+
+        // Настройки по умолчанию убирают необязательные поля, учётная запись остаётся.
+        settings.set_config(&ProfileConfig::default());
+        repo.upsert("work", settings).unwrap();
+        let text = fs::read_to_string(repo.path()).unwrap();
+        for field in [
+            "allow_path",
+            "dynamic_toolsets",
+            "tools_file",
+            "timeout",
+            "max_response_bytes",
+            "log_level",
+        ] {
+            assert!(!text.contains(field), "{field}: {text}");
+        }
+        let loaded = repo.get("work").unwrap().unwrap();
+        assert_eq!(loaded.config(), ProfileConfig::default());
+        assert_eq!(
+            loaded,
+            ProfileSettings {
+                allow_write: false,
+                toolsets: vec![],
+                dynamic_toolsets: false,
+                ..sample()
+            }
+        );
+    }
+
+    #[test]
+    fn files_of_earlier_versions_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let text = "[profiles.codex]
+region = \"ru\"
+apps = [\"100000001\"]
+packages = [\"com.example.app\"]
+client = \"codex\"
+allow_write = true
+allow_destructive = false
+toolsets = [
+    \"apps\",
+    \"releases\",
+]
+dynamic_toolsets = true
+projects = [\"100\"]
+app_secrets = [\"100000001\"]
+";
+        fs::write(repo.path(), text).unwrap();
+        let settings = repo.get("codex").unwrap().unwrap();
+        assert_eq!(settings, sample());
+        // Без новых настроек файл пишется так же, как прежними версиями.
+        repo.upsert("codex", settings).unwrap();
+        assert_eq!(fs::read_to_string(repo.path()).unwrap(), text);
     }
 
     #[test]
@@ -647,7 +756,7 @@ mod tests {
         fs::write(repo.path(), "[profiles.old]\nallow_destructive = true\n").unwrap();
         let old = repo.get("old").unwrap().unwrap();
         assert!(!old.allow_write);
-        assert!(old.writes_allowed());
+        assert_eq!(old.config().access.level, mcp_kit::AccessLevel::Destructive);
         assert_eq!(old.region, Region::Cn);
         repo.upsert("old", old).unwrap();
         assert!(repo.get("old").unwrap().unwrap().allow_write);
@@ -696,7 +805,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
         let store = MemoryStore::new();
-        let err = load_profile_with(&repo, &store, "work").unwrap_err();
+        let err = load(&repo, &store, "work").unwrap_err();
         assert!(
             err.to_string().contains("auth login --profile work"),
             "{err}"
@@ -704,7 +813,7 @@ mod tests {
 
         store.set("work", &credentials("1")).unwrap();
         repo.upsert("work", sample()).unwrap();
-        let profile = load_profile_with(&repo, &store, "work").unwrap();
+        let profile = load(&repo, &store, "work").unwrap();
         assert_eq!(profile.name, "work");
         assert_eq!(profile.settings, sample());
         assert!(
@@ -714,9 +823,9 @@ mod tests {
         let config = profile.client_config();
         assert_eq!(config.region, Region::Ru);
         assert!(config.base_url.is_none());
-        let client = profile.api_client().unwrap();
+        let client = ApiClient::new(config).unwrap();
         assert!(!format!("{client:?}").contains(credentials("1").client_secret().expose()));
-        assert!(load_profile_with(&repo, &store, "bad name").is_err());
+        assert!(load(&repo, &store, "bad name").is_err());
 
         // Клиент проекта из списка профиля попадает в настройки клиента API; проект без
         // записи — проблема, а не ошибка.
@@ -729,7 +838,7 @@ mod tests {
             profile.project_problems
         );
         store.set_project("work", "100", &credentials("3")).unwrap();
-        let profile = load_profile_with(&repo, &store, "work").unwrap();
+        let profile = load(&repo, &store, "work").unwrap();
         assert!(profile.project_problems.is_empty());
         let config = profile.client_config();
         assert_eq!(config.projects.len(), 1);
@@ -739,7 +848,7 @@ mod tests {
 
         // Без файла профилей — регион по умолчанию.
         store.set(DEFAULT_PROFILE, &credentials("2")).unwrap();
-        let profile = load_profile_with(&repo, &store, DEFAULT_PROFILE).unwrap();
+        let profile = load(&repo, &store, DEFAULT_PROFILE).unwrap();
         assert_eq!(profile.settings.region, Region::Cn);
     }
 
@@ -756,7 +865,7 @@ mod tests {
         repo.upsert("guest", settings.clone()).unwrap();
         // API-клиент того же имени не подходит профилю со входом пользователя.
         store.set("guest", &credentials("4")).unwrap();
-        let err = load_profile_with(&repo, &store, "guest").unwrap_err();
+        let err = load(&repo, &store, "guest").unwrap_err();
         assert!(err.to_string().contains("has no team"), "{err}");
         repo.upsert(
             "guest",
@@ -769,7 +878,7 @@ mod tests {
         let text = fs::read_to_string(repo.path()).unwrap();
         assert!(text.contains("type = \"oauth\""), "{text}");
         assert!(text.contains("team_id = \"7700\""), "{text}");
-        let err = load_profile_with(&repo, &store, "guest").unwrap_err();
+        let err = load(&repo, &store, "guest").unwrap_err();
         assert!(
             err.to_string()
                 .contains("auth login --oauth --profile guest"),
@@ -778,7 +887,7 @@ mod tests {
         store
             .set_oauth("guest", &crate::testing::sign_in("4"))
             .unwrap();
-        let profile = load_profile_with(&repo, &store, "guest").unwrap();
+        let profile = load(&repo, &store, "guest").unwrap();
         let ProfileAuth::User { team_id, .. } = &profile.auth else {
             panic!("{profile:?}");
         };
@@ -787,7 +896,7 @@ mod tests {
         assert!(config.credentials.is_none());
         let session = config.oauth.as_ref().unwrap();
         assert_eq!(session.team_id.as_deref(), Some("7700"));
-        profile.api_client().unwrap();
+        ApiClient::new(config).unwrap();
         // API-клиентский профиль в файле — без поля `type`.
         repo.upsert("plain", ProfileSettings::default()).unwrap();
         let text = fs::read_to_string(repo.path()).unwrap();

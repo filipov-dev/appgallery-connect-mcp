@@ -133,7 +133,8 @@ async fn search_works_without_the_api() {
         .find(|r| r["tool"] == "list_certificates")
         .unwrap_or_else(|| panic!("{body}"));
     assert_eq!(found["toolset"], "provisioning");
-    assert!(found["status"].as_str().unwrap().contains("--toolsets"));
+    let status = found["status"].as_str().unwrap();
+    assert!(status.contains("`appgallery-connect-mcp ui`"), "{status}");
 
     let result = call(&client, "api_search", json!({"tool_name": "submit_app"})).await;
     let body = json_of(&result);

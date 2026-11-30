@@ -12,7 +12,7 @@
 //! наборов, включённых наборов и приложений профиля. Если уровня доступа не хватает на весь
 //! сценарий ([`PromptDef::full_access`]), промпт работает в режиме чтения: инструменты выше
 //! уровня сервера помечаются «not available», а агенту велено подготовить остальное и сказать
-//! пользователю, какой флаг нужен. Перед действиями уровня удаления промпт требует явного
+//! пользователю, какие права нужны. Перед действиями уровня удаления промпт требует явного
 //! подтверждения пользователя.
 //!
 //! Тексты — для агента, на английском. Имена инструментов в тексте пишутся в обратных
@@ -84,8 +84,8 @@ pub struct PromptSetup {
     pub enabled_toolsets: Vec<String>,
     /// `appId` приложений по умолчанию из профиля.
     pub apps: Vec<String>,
-    /// Сервер работает по HTTP (`serve --http`): уровень доступа и наборы задаёт оператор
-    /// сервера, поэтому подсказки говорят о токене доступа, а не о флагах запуска.
+    /// Сервер работает по HTTP (`serve --http-config`): уровень доступа и наборы задаёт
+    /// оператор сервера, поэтому подсказки говорят о токене доступа, а не о профиле.
     pub http: bool,
 }
 
@@ -127,8 +127,8 @@ pub fn info(prompt: &PromptDef) -> Prompt {
 }
 
 /// `prompts/get`: находит промпт по имени среди доступных при уровне сервера, проверяет
-/// аргументы и рендерит текст. Промпт выше уровня доступа — ошибка с флагом, который его
-/// включает.
+/// аргументы и рендерит текст. Промпт выше уровня доступа — ошибка с подсказкой, что его
+/// разрешает.
 pub fn get(
     prompts: &[PromptDef],
     setup: &PromptSetup,
@@ -268,7 +268,7 @@ impl Render<'_> {
     }
 
     /// Имя инструмента в обратных кавычках с пометкой уровня: у инструментов чтения пометки
-    /// нет, у недоступных при уровне сервера — «not available» и флаг.
+    /// нет, у недоступных при уровне сервера — «not available» и что его разрешает.
     fn tool(&self, name: &str) -> String {
         match tool_info(name) {
             Some((AccessLevel::Read, _)) | None => format!("`{name}`"),
@@ -350,16 +350,16 @@ impl Render<'_> {
                 out.push_str(&format!(
                     " Not enabled on this server: {list}, so their tools are not registered. The \
                      server operator sets the toolsets of this remote server; until they change \
-                     them call their operations with {} (composite tools cannot be called that \
+                     them, call their operations with {} (composite tools cannot be called that \
                      way).",
                     self.tool("api_request")
                 ));
             } else {
                 out.push_str(&format!(
-                    " Not enabled on this server: {list}, so their tools are not registered. Ask \
-                     the user to restart the server with --toolsets that include them (or \
-                     --toolsets all); until then call their operations with {} (composite tools \
-                     cannot be called that way).",
+                    " Not enabled on this server: {list}, so their tools are not registered. The \
+                     user can enable them for the server's profile in `appgallery-connect-mcp \
+                     ui` and restart the MCP client; until then, call their operations with {} \
+                     (composite tools cannot be called that way).",
                     self.tool("api_request")
                 ));
             }
@@ -1024,7 +1024,7 @@ mod tests {
         out
     }
 
-    /// Слова в обратных кавычках, похожие на имена инструментов (флаги `--...` не берутся),
+    /// Слова в обратных кавычках, похожие на имена инструментов (параметры `--...` не берутся),
     /// с текстом после закрывающей кавычки.
     fn backticked(text: &str) -> Vec<(String, String)> {
         let parts: Vec<&str> = text.split('`').collect();
@@ -1295,8 +1295,8 @@ mod tests {
 
     #[test]
     fn http_mode_speaks_about_access_tokens() {
-        // В HTTP-режиме уровень и наборы задаёт оператор сервера: флаги запуска в тексте
-        // промпта агенту не помогут.
+        // В HTTP-режиме уровень и наборы задаёт оператор сервера: профиль и команды CLI в
+        // тексте промпта агенту не помогут.
         for prompt in all() {
             for access in [
                 AccessLevel::Read,
@@ -1309,18 +1309,11 @@ mod tests {
                 let mut http = setup(access, false, &[], &[]);
                 http.http = true;
                 let text = render(&prompt, &http, &[("dir", "meta"), ("file", "app.aab")]);
-                for flag in [
-                    "--allow-write",
-                    "--allow-destructive",
-                    "--toolsets",
-                    "--allow-path",
-                ] {
-                    assert!(
-                        !text.contains(flag),
-                        "{} at {access:?} mentions {flag}: {text}",
-                        prompt.name
-                    );
-                }
+                assert!(
+                    !text.contains("appgallery-connect-mcp ui"),
+                    "{} at {access:?}: {text}",
+                    prompt.name
+                );
             }
         }
         let mut http = setup(AccessLevel::Write, false, &[], &[]);

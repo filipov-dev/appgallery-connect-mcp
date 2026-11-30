@@ -185,8 +185,8 @@ async fn tool_list_follows_access_and_toolsets() {
 }
 
 #[tokio::test]
-async fn without_flags_no_tool_changes_data() {
-    // Даже со всеми наборами без флагов доступа нет ни одного инструмента записи или
+async fn read_only_server_has_no_tool_that_changes_data() {
+    // Даже со всеми наборами при правах «только чтение» нет ни одного инструмента записи или
     // удаления.
     let client = connect(server(
         "http://127.0.0.1:9",
@@ -210,7 +210,7 @@ async fn without_flags_no_tool_changes_data() {
 }
 
 #[tokio::test]
-async fn unregistered_tools_explain_the_flag_and_unknown_tools_fail() {
+async fn unregistered_tools_explain_what_enables_them_and_unknown_tools_fail() {
     let api = MockServer::start().await;
     let client = connect(server(&api.uri(), options(AccessLevel::Read, None))).await;
 
@@ -235,7 +235,7 @@ async fn unregistered_tools_explain_the_flag_and_unknown_tools_fail() {
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
     assert!(message.contains("toolset `provisioning`"), "{message}");
-    assert!(message.contains("--toolsets"), "{message}");
+    assert!(message.contains("`appgallery-connect-mcp ui`"), "{message}");
 
     // Совсем неизвестное имя — ошибка протокола.
     let err = client

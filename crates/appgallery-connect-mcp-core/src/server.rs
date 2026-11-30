@@ -154,7 +154,7 @@ impl Session {
 
 impl AppGalleryServer {
     /// Создаёт сервер. Ошибка — неизвестный набор инструментов в `options.toolsets`,
-    /// некорректные составные инструменты или недоступный каталог `--allow-path`.
+    /// некорректные составные инструменты или недоступный каталог `allow_path`.
     ///
     /// Локальные файлы — рабочий каталог, временный каталог и
     /// [`ServerOptions::allowed_paths`] ([`FilePolicy::with_defaults`]); в HTTP-режиме —
@@ -247,7 +247,7 @@ impl AppGalleryServer {
     pub async fn call(&self, name: &str, args: JsonObject) -> Result<CallToolResult, ErrorData> {
         let registry = self.registry();
         let Some(tool) = registry.get(name) else {
-            // Известный, но выключенный инструмент: агенту объясняем, какой флаг нужен.
+            // Известный, но выключенный инструмент: агенту объясняем, что его включает.
             return match registry.unavailable_reason(name) {
                 Some(reason) => Ok(failure(&ToolError::new(reason))),
                 None => Err(ErrorData::invalid_params(
@@ -884,7 +884,7 @@ fn uses_legacy_session(context: &RequestContext<RoleServer>) -> bool {
         .is_none_or(|version| version.as_str() < ProtocolVersion::V_2026_07_28.as_str())
 }
 
-/// Локальные файлы HTTP-сервера: только каталоги сервера из `--allow-path`, относительные
+/// Локальные файлы HTTP-сервера: только каталоги сервера из `allow_path`, относительные
 /// пути — от первого из них. Рабочий и временный каталоги сервера к клиенту отношения не
 /// имеют; без каталогов файлов нет ([`FilePolicy::disabled`]).
 pub fn http_file_policy(allowed: &[PathBuf]) -> Result<FilePolicy, crate::files::FilePolicyError> {
@@ -1024,7 +1024,7 @@ pub fn server_instructions(
          - Finding operations: `api_search` searches all AppGallery Connect API operations by \
          words in English or Russian (tool names, operation IDs, summaries, paths), including \
          tools not enabled here and operations without a tool, and tells the toolset, the \
-         access level and which flag or toolset enables a tool; with `tool_name` it returns \
+         access level and what enables a tool; with `tool_name` it returns \
          the full argument schema of one tool. Use it when no listed tool fits. `api_request` \
          calls any Connect API path on the host of the profile region (`method`, a `path` \
          starting with `/api/` such as `/api/publish/v2/app-info`, `query`, `headers` for \
@@ -1126,7 +1126,7 @@ pub fn files_instructions(
     format!(
         "\n- Local files: `save_to` takes a path (absolute, or relative to the server's \
          working directory) of a new file inside the allowed directories: {}. Other paths \
-         are rejected; the user can allow more directories for the server's profile with \
+         are rejected; the user can allow more directories for the server's profile in \
          `appgallery-connect-mcp ui`. Existing files are never \
          overwritten, and the parent directory must exist. Files are downloaded only from \
          Huawei hosts. `save_to` cannot be combined with `jq`.",
@@ -1135,7 +1135,7 @@ pub fn files_instructions(
 }
 
 /// Раздел о локальных файлах HTTP-сервера: файлы клиента серверу недоступны, файловые
-/// аргументы — пути в каталогах сервера из `--allow-path`, без них — ни одного.
+/// аргументы — пути в каталогах сервера из `allow_path`, без них — ни одного.
 fn http_files_instructions(files: &FilePolicy, saves: bool) -> String {
     if files.is_disabled() {
         return "\n- Local files: this server runs remotely over HTTP and has no file directory: \
@@ -1279,7 +1279,7 @@ fn projects_text(team: Option<&str>) -> &'static str {
 }
 
 /// Уровень доступа для инструкций. В HTTP-режиме уровень задаёт токен доступа клиента
-/// (оператор сервера), а не флаги, которые пользователь передаёт при запуске.
+/// (оператор сервера), а не профиль пользователя.
 fn access_text(level: AccessLevel, http: bool) -> &'static str {
     match (level, http) {
         (AccessLevel::Read, true) => {
@@ -1551,20 +1551,23 @@ mod tests {
         assert!(read.contains("server operator"), "{read}");
         assert!(read.contains("kept on the server"), "{read}");
         assert!(read.contains("has no file directory"), "{read}");
-        // Флаги запуска, профиль и команды CLI к пользователю HTTP-сервера не относятся.
-        assert!(!read.contains("--allow-write"), "{read}");
+        // Профиль и команды CLI к пользователю HTTP-сервера не относятся.
+        assert!(!read.contains("appgallery-connect-mcp ui"), "{read}");
         assert!(!read.contains("auth login"), "{read}");
         assert!(!read.contains("auth status"), "{read}");
         assert!(!read.contains("system keychain"), "{read}");
         assert!(!read.contains("the profile `ci`"), "{read}");
         let write = http(AccessLevel::Write, Vec::new());
         assert!(write.contains("destructive level"), "{write}");
-        assert!(!write.contains("--allow-destructive"), "{write}");
+        assert!(!write.contains("appgallery-connect-mcp ui"), "{write}");
 
         let dir = tempfile::tempdir().unwrap();
         let with_files = http(AccessLevel::Write, vec![dir.path().to_path_buf()]);
         assert!(with_files.contains("paths on the server"), "{with_files}");
-        assert!(!with_files.contains("--allow-path"), "{with_files}");
+        assert!(
+            !with_files.contains("appgallery-connect-mcp ui"),
+            "{with_files}"
+        );
         assert!(!with_files.contains("working directory"), "{with_files}");
     }
 

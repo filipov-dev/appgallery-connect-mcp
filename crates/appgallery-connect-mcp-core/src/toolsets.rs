@@ -1,4 +1,4 @@
-//! Наборы инструментов (`--toolsets`) и динамические наборы (`serve --dynamic-toolsets`).
+//! Наборы инструментов и динамические наборы (`dynamic_toolsets` профиля).
 //!
 //! Набор — несколько связанных операций под коротким английским slug из
 //! `appgallery_connect_api::spec::toolsets()`. Набор выбирается точным совпадением slug;
@@ -13,7 +13,7 @@
 //! **Динамические наборы.** Клиенты без отложенной загрузки инструментов (например, Codex)
 //! кладут описания всех инструментов в контекст сразу. В динамическом режиме при запуске
 //! регистрируются только `list_toolsets`, `enable_toolset`, `disable_toolset` и наборы из
-//! `--toolsets` или профиля (без них — ни одного). Агент включает нужный набор, сервер
+//! настроек профиля (без них — ни одного). Агент включает нужный набор, сервер
 //! пересобирает реестр ([`ToolRegistry::with_toolsets`]) и сообщает клиенту
 //! `notifications/tools/list_changed`. Составные и пользовательские инструменты входят в
 //! свои наборы и включаются вместе с ними.
@@ -35,7 +35,7 @@ use serde_json::{Map, Value, json};
 use crate::error::ToolError;
 use crate::registry::{ToolKind, ToolRegistry, access_action};
 
-/// Значение `--toolsets`, которое включает все наборы.
+/// Имя, которое включает все наборы.
 pub const ALL_TOOLSETS: &str = "all";
 
 /// Набор инструментов: slug, описание и число операций в спецификации.
@@ -45,11 +45,11 @@ pub struct Toolset {
     pub description: &'static str,
     /// Число инструментов операций набора (без исключённых операций).
     pub operations: usize,
-    /// Включён без `--toolsets`.
+    /// Включён по умолчанию.
     pub default: bool,
 }
 
-/// Наборы, включённые без `--toolsets` и без настройки профиля, в порядке дополнения.
+/// Наборы, включённые, когда в настройках ничего не выбрано, в порядке дополнения.
 pub fn default_toolsets() -> Vec<&'static str> {
     toolsets()
         .iter()
@@ -389,15 +389,17 @@ pub fn toggle(
     let note = if enable && !changed_sets.is_empty() && diff.is_empty() {
         Some(
             "No tools were added: all tools of this toolset are above the server's access \
-             level. Only the user can allow them by restarting the server."
+             level. Only the user can allow them, for the server's profile in \
+             `appgallery-connect-mcp ui`."
                 .to_owned(),
         )
     } else if enable && !diff.is_empty() {
         Some(
             "The client was notified that the tool list changed. If these tools do not appear \
              in your tool list, the client does not reload it: call the same operations with \
-             `api_request` (toolsets do not limit it), or ask the user to restart the server \
-             with these toolsets in --toolsets."
+             `api_request` (toolsets do not limit it), or ask the user to enable these \
+             toolsets for the server's profile in `appgallery-connect-mcp ui` and restart the \
+             client."
                 .to_owned(),
         )
     } else {
@@ -436,7 +438,7 @@ mod tests {
 
     #[test]
     fn initial_registry_has_only_built_in_tools() {
-        // Без `--toolsets` в динамическом режиме — ни одного набора, а не наборы по умолчанию:
+        // Без выбранных наборов в динамическом режиме — ни одного набора, а не наборы по умолчанию:
         // остаются поиск, запрос и управление наборами.
         let reg = registry(AccessLevel::Destructive, None);
         let mut names: Vec<String> = reg.iter().map(|t| t.tool.name.to_string()).collect();

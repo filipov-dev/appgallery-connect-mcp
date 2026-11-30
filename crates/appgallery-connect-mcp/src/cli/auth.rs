@@ -28,6 +28,12 @@
 //!
 //! `auth app-secret set|remove` управляет секретами приложений (подпись серверных API
 //! покупок в приложении, [`app_secret`]).
+//!
+//! Настройки сервера (права, наборы, пределы) меняет только `appgallery-connect-mcp ui`:
+//! вход их не трогает, новый профиль получает только чтение и наборы по запросу. `auth
+//! status` показывает действующие настройки ([`server_settings`]). `auth logout` удаляет
+//! профиль вместе с одобренными правами, причём одобрение — первым (см.
+//! [`mcp_kit::approval::forget_with`]).
 
 use std::path::PathBuf;
 
@@ -38,9 +44,13 @@ use appgallery_connect_api::{
 };
 use clap::ArgGroup;
 use clap::{Args, Subcommand};
+use mcp_kit::approval::{self, ApprovalStore};
 
 pub use super::ProfileArg;
+use super::serve::{ServeSettings, approval_text, log_level_text};
+use super::tools::user_tools_file;
 use crate::browser::{BrowserEnv, decide};
+use crate::clients::EXE_STEM;
 pub use crate::login::Discarded;
 use crate::login::{
     Previous, SecretSource, default_apps, default_packages, discard, read_client_id,
@@ -77,19 +87,22 @@ pub enum AuthCommand {
     /// redirect to 127.0.0.1), lists the teams of the user and saves the chosen team in the
     /// profile; the OAuth client and the refresh token are saved only in the system keychain.
     Login(LoginArgs),
-    /// Show the profile, its region, the client ID (masked) and whether the credentials are
-    /// stored; with --check also get an access token.
+    /// Show the profile, its region, the client ID (masked), whether the credentials are
+    /// stored, and the server settings in effect; with --check also get an access token.
     ///
-    /// Without --profile, shows every profile in profiles.toml. The secret and the access
-    /// token are never printed. Exits with an error if credentials are missing or the check
-    /// fails.
+    /// Without --profile, shows every profile in profiles.toml. The settings are those
+    /// `serve` runs with: access and its approval on this Mac, directories, toolsets, custom
+    /// tools and limits. Change them with `appgallery-connect-mcp ui`. The secret and the
+    /// access token are never printed. Exits with an error if credentials are missing, the
+    /// settings do not let the server start or the check fails.
     Status(StatusArgs),
-    /// Remove the stored API client credentials or user sign-in of the profile (and its
-    /// project-level API clients) from the system keychain and the profile from
-    /// profiles.toml.
+    /// Remove the profile: its API client credentials or user sign-in, project-level API
+    /// clients and app secrets from the system keychain, its approved access on this Mac and
+    /// its settings in profiles.toml.
     ///
-    /// With --forget a user sign-in (auth login --oauth) is also revoked at HUAWEI ID first;
-    /// if revoking fails, nothing is removed.
+    /// The approved access is removed first; if that fails, nothing else is removed. With
+    /// --forget a user sign-in (auth login --oauth) is also revoked at HUAWEI ID; if revoking
+    /// fails, the sign-in, the credentials and the profile are kept.
     Logout(LogoutArgs),
     /// Manage the project-level API clients of a profile.
     ///
@@ -313,12 +326,23 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<()> {
         }
         AuthCommand::Status(args) => {
             let verifier = args.check.then(Verifier::new);
-            status(&store, &repo, verifier.as_ref(), &mut ui, &args).await
+            let approvals = approval::platform_store(EXE_STEM);
+            status(
+                &store,
+                &repo,
+                approvals.as_deref(),
+                verifier.as_ref(),
+                &mut ui,
+                &args,
+            )
+            .await
         }
         AuthCommand::Logout(args) => {
+            let approvals = approval::platform_store(EXE_STEM);
             logout(
                 &store,
                 &repo,
+                approvals.as_deref(),
                 &Verifier::new(),
                 &mut ui,
                 &args.profile.profile,
@@ -563,7 +587,8 @@ pub async fn login(
         bail!("internal error: `auth login --oauth` goes through the user sign-in");
     }
     let saved = repo.get(profile)?;
-    let mut settings = saved.clone().unwrap_or_default();
+    let new_profile = saved.is_none();
+    let mut settings = saved.unwrap_or_else(ProfileSettings::new_profile);
     let was_user = settings.kind == ProfileKind::Oauth;
     // У профиля один способ входа: API-клиент заменяет вход пользователя.
     settings.kind = ProfileKind::ApiClient;
@@ -581,7 +606,7 @@ pub async fn login(
     }
     let region = settings.region;
     let mut region_line = format!("Region: {}.", describe_region(region));
-    if args.region.is_none() && saved.is_none() {
+    if args.region.is_none() && new_profile {
         region_line.push_str(" Pass --region de, sg or ru for an account on another site.");
     }
     ui.say(&region_line);
@@ -625,10 +650,6 @@ pub async fn login(
     Ok(())
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
-}
-
 fn list_or_dash(values: &[String]) -> String {
     if values.is_empty() {
         "-".to_owned()
@@ -637,9 +658,96 @@ fn list_or_dash(values: &[String]) -> String {
     }
 }
 
+/// Строки `auth status` о настройках сервера: тех, с которыми запустится `serve` через
+/// stdio. Без сети и учётных данных. Возвращает причину, по которой сервер с ними не
+/// запустится.
+fn server_settings(
+    repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
+    ui: &mut dyn Ui,
+    profile: &str,
+) -> Option<String> {
+    let mut say = |name: &str, value: String| ui.say(&format!("{:<14}{value}", format!("{name}:")));
+    let settings = match ServeSettings::load(Some(profile), repo, approvals) {
+        Ok(settings) => settings,
+        Err(err) => return Some(format!("{err:#}")),
+    };
+    let (preview, problem) = match settings.preview(repo) {
+        Ok(preview) => (Some(preview), None),
+        Err(err) => (None, Some(format!("{err:#}"))),
+    };
+    let unknown = || "unknown, see the error below".to_owned();
+    let config = &settings.config;
+
+    say("Access", config.access.level.to_string());
+    say("Approval", approval_text(&settings.approval));
+    if let Some(warning) = &settings.warning {
+        say("Warning", warning.clone());
+    }
+    say(
+        "Local files",
+        preview
+            .as_ref()
+            .map_or_else(unknown, |preview| preview.files.describe_roots()),
+    );
+    let toolsets = preview.as_ref().map_or_else(
+        || config.toolsets.clone(),
+        |preview| preview.registry.enabled_toolsets().to_vec(),
+    );
+    say(
+        "Toolsets",
+        match (toolsets.is_empty(), config.dynamic_toolsets) {
+            (true, true) => "on demand (none at start)".to_owned(),
+            (false, true) => format!("{} (and others on demand)", toolsets.join(", ")),
+            (true, false) => unknown(),
+            (false, false) if config.toolsets.is_empty() => {
+                format!("{} (default)", toolsets.join(", "))
+            }
+            (false, false) => toolsets.join(", "),
+        },
+    );
+    say(
+        "Tools",
+        preview
+            .as_ref()
+            .map_or_else(unknown, |preview| preview.registry.len().to_string()),
+    );
+    say(
+        "Custom tools",
+        preview.as_ref().map_or_else(unknown, |preview| {
+            let tools = &preview.options.custom_tools;
+            let registered = tools
+                .iter()
+                .filter(|tool| preview.registry.get(&tool.name).is_some())
+                .count();
+            format!("{} defined, {registered} registered", tools.len())
+        }),
+    );
+    let user_file = user_tools_file(repo);
+    let missing = if user_file.exists() {
+        ""
+    } else {
+        " (not found)"
+    };
+    let mut tools_files = vec![format!("{}{missing}", user_file.display())];
+    tools_files.extend(config.tools_file.iter().map(|p| p.display().to_string()));
+    say("Tools files", tools_files.join(", "));
+    say("Timeout", format!("{} s", config.limits.timeout_secs()));
+    say(
+        "Max response",
+        format!("{} bytes", config.limits.response_bytes()),
+    );
+    say(
+        "Log level",
+        log_level_text(config.limits.log_level.as_deref()),
+    );
+    problem
+}
+
 pub async fn status(
     store: &dyn CredentialStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     verifier: Option<&Verifier>,
     ui: &mut dyn Ui,
     args: &StatusArgs,
@@ -678,7 +786,8 @@ pub async fn status(
         ui.say("");
         let (problems, projects) = profile_status(store, verifier, ui, name, saved.as_ref()).await;
         team_problems |= !problems.is_empty();
-        let all: Vec<String> = problems.into_iter().chain(projects).collect();
+        let server = server_settings(repo, approvals, ui, name);
+        let all: Vec<String> = problems.into_iter().chain(projects).chain(server).collect();
         if !all.is_empty() {
             not_ready.push(format!("profile `{name}`: {}", all.join("; ")));
         }
@@ -688,8 +797,8 @@ pub async fn status(
 
     if !not_ready.is_empty() {
         if !team_problems {
-            // Проблемы только у клиентов проектов и секретов приложений: их тексты уже
-            // называют `auth project add` и `auth app-secret set`.
+            // Проблемы только у клиентов проектов, секретов приложений и настроек сервера:
+            // их тексты уже называют команду, которая это исправит.
             bail!("not ready: {}", not_ready.join(". "));
         }
         let fix = match profiles.as_slice() {
@@ -699,7 +808,10 @@ pub async fn status(
             [(name, _)] => format!("appgallery-connect-mcp auth login --profile {name}"),
             _ => "appgallery-connect-mcp auth login [--oauth] --profile <name>".to_owned(),
         };
-        bail!("not ready: {}. Fix it with `{fix}`", not_ready.join(". "));
+        bail!(
+            "not ready: {}. Fix the credentials with `{fix}`",
+            not_ready.join(". ")
+        );
     }
     Ok(())
 }
@@ -728,23 +840,7 @@ async fn profile_status(
         "Packages:     {}",
         list_or_dash(&settings.packages)
     ));
-    if saved.is_some() {
-        // Действующий уровень, как у `serve`: удаление подразумевает запись.
-        ui.say(&format!(
-            "Write:        {}",
-            yes_no(settings.writes_allowed())
-        ));
-        ui.say(&format!(
-            "Delete:       {}",
-            yes_no(settings.allow_destructive)
-        ));
-        let toolsets = if settings.toolsets.is_empty() {
-            "default".to_owned()
-        } else {
-            settings.toolsets.join(",")
-        };
-        ui.say(&format!("Toolsets:     {toolsets}"));
-    } else {
+    if saved.is_none() {
         ui.say("Settings:     none in profiles.toml (region cn, read-only defaults)");
     }
     let mut project_problems = projects_status(store, verifier, ui, name, &settings).await;
@@ -873,17 +969,56 @@ async fn projects_status(
     problems
 }
 
+/// Удаляет профиль: одобренные права, все его учётные данные и настройки. С `forget` вход
+/// пользователя ещё и отзывается на сервере HUAWEI ID.
 pub async fn logout(
     store: &dyn CredentialStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     verifier: &Verifier,
     ui: &mut dyn Ui,
     profile: &str,
     forget: bool,
 ) -> anyhow::Result<()> {
     validate_profile_name(profile)?;
-    let settings = repo.get(profile)?;
-    // Вход пользователя — первым: если отзыв (`--forget`) не удался, ничего не удаляется.
+    let settings = repo.get(profile)?.unwrap_or_default();
+    let remove = async {
+        remove_credentials(store, verifier, ui, profile, &settings, forget).await?;
+        if repo
+            .remove(profile)
+            .with_context(|| format!("cannot remove profile `{profile}`"))?
+        {
+            ui.say(&format!(
+                "Profile `{profile}` removed from {}.",
+                repo.path().display()
+            ));
+        } else {
+            ui.say(&format!("Profile `{profile}` has no saved settings."));
+        }
+        Ok(())
+    };
+    // Одобренные права удаляются первыми. Если это не удалось, `remove` не начинается: вход
+    // не отзывается, учётные данные и профиль остаются, команду можно повторить.
+    approval::forget_with(approvals, profile, || Ok::<_, anyhow::Error>(remove))
+        .with_context(|| {
+            format!(
+                "cannot remove the approved access of profile `{profile}`; nothing was removed, \
+                 run the command again"
+            )
+        })?
+        .await
+}
+
+/// Удаляет из хранилища все учётные данные профиля.
+async fn remove_credentials(
+    store: &dyn CredentialStore,
+    verifier: &Verifier,
+    ui: &mut dyn Ui,
+    profile: &str,
+    settings: &ProfileSettings,
+    forget: bool,
+) -> anyhow::Result<()> {
+    // Вход пользователя — первым: если отзыв (`--forget`) не удался, остальное остаётся.
     let had_sign_in = oauth::logout(store, verifier, ui, profile, forget).await?;
     if forget && !had_sign_in {
         ui.say(&format!(
@@ -891,13 +1026,10 @@ pub async fn logout(
              --oauth`)."
         ));
     }
-    // Затем клиенты проектов и секреты приложений: их списки — в файле профилей, который
-    // удаляется ниже.
-    let (projects, apps) = settings
-        .map(|settings| (settings.projects, settings.app_secrets))
-        .unwrap_or_default();
-    app_secret::remove_all(store, ui, profile, &apps)?;
-    for project_id in &projects {
+    // Затем клиенты проектов и секреты приложений: их списки — в файле профилей, из
+    // которого профиль удаляется последним.
+    app_secret::remove_all(store, ui, profile, &settings.app_secrets)?;
+    for project_id in &settings.projects {
         match store.delete_project(profile, project_id) {
             Ok(()) => ui.say(&format!(
                 "Project-level API client of project `{project_id}` removed from the system \
@@ -928,17 +1060,6 @@ pub async fn logout(
                 "cannot remove the credentials of profile `{profile}`; the profile was kept"
             )));
         }
-    }
-    if repo
-        .remove(profile)
-        .with_context(|| format!("cannot remove profile `{profile}`"))?
-    {
-        ui.say(&format!(
-            "Profile `{profile}` removed from {}.",
-            repo.path().display()
-        ));
-    } else {
-        ui.say(&format!("Profile `{profile}` has no saved settings."));
     }
     Ok(())
 }

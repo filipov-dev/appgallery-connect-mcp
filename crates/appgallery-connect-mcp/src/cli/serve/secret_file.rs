@@ -1,4 +1,5 @@
-//! Учётные данные API-клиента из файла секрета (`serve --http --secret-file`).
+//! Учётные данные API-клиента из файла секрета (поле `secret_file` файла настроек
+//! HTTP-режима).
 //!
 //! Единственное исключение из правила «учётные данные только в системном хранилище»: в
 //! контейнере (Docker, Kubernetes) системного хранилища нет, и секрет приходит файлом
@@ -10,9 +11,10 @@
 //!
 //! Форматы файла:
 //! - только секрет API-клиента (одна строка, перевод строки в конце допускается);
-//!   идентификатор клиента — флагом `--client-id`: он не секрет и в файл секрета не нужен;
+//!   идентификатор клиента — полем `client_id` настроек: он не секрет и в файл секрета не
+//!   нужен;
 //! - JSON `{"client_id": "...", "client_secret": "..."}` — как запись системного хранилища
-//!   и файл `key exec --format json`; `--client-id` тогда не передаётся.
+//!   и файл `key exec --format json`; `client_id` в настройках тогда не указывается.
 //!
 //! Содержимое файла и путь к нему в ответы MCP не попадают; тексты ошибок разбора не
 //! содержат значений ([`appgallery_connect_api::CredentialsError`]).
@@ -25,8 +27,8 @@ use appgallery_connect_api::ApiClientCredentials;
 use appgallery_connect_api::credentials::MAX_STORED_BYTES;
 use zeroize::Zeroizing;
 
-/// Читает и проверяет учётные данные API-клиента из файла секрета. `client_id` — значение
-/// `--client-id` (нужно, если в файле только секрет).
+/// Читает и проверяет учётные данные API-клиента из файла секрета. `client_id` — поле
+/// `client_id` настроек (нужно, если в файле только секрет).
 pub fn load(path: &Path, client_id: Option<&str>) -> anyhow::Result<ApiClientCredentials> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("cannot open the secret file {}", path.display()))?;
@@ -64,7 +66,7 @@ pub fn load(path: &Path, client_id: Option<&str>) -> anyhow::Result<ApiClientCre
         if client_id.is_some() {
             bail!(
                 "the secret file {} already holds the client ID (JSON with client_id and \
-                 client_secret): do not pass --client-id",
+                 client_secret): remove `client_id` from the HTTP config",
                 path.display()
             );
         }
@@ -72,9 +74,9 @@ pub fn load(path: &Path, client_id: Option<&str>) -> anyhow::Result<ApiClientCre
     }
     let client_id = client_id.ok_or_else(|| {
         anyhow!(
-            "the secret file {} holds only the API client secret: pass the client ID with \
-             --client-id <ID> (AppGallery Connect > Users and permissions > API key > Connect \
-             API)",
+            "the secret file {} holds only the API client secret: set `client_id` in the HTTP \
+             config to the client ID (AppGallery Connect > Users and permissions > API key > \
+             Connect API)",
             path.display()
         )
     })?;
@@ -102,7 +104,7 @@ fn check_permissions(path: &Path, metadata: &std::fs::Metadata) -> anyhow::Resul
 #[cfg(not(unix))]
 fn check_permissions(path: &Path, _metadata: &std::fs::Metadata) -> anyhow::Result<()> {
     bail!(
-        "--secret-file {} is supported only on Unix (Docker and Kubernetes secrets); store the \
+        "`secret_file` {} is supported only on Unix (Docker and Kubernetes secrets); store the \
          API client in the system keychain with `appgallery-connect-mcp auth login` instead",
         path.display()
     )
@@ -141,7 +143,7 @@ mod tests {
         let path = write(dir.path(), "credentials.json", &json, 0o600);
         assert_eq!(load(&path, None).unwrap(), credentials("file"));
         let err = load(&path, Some(&id)).unwrap_err().to_string();
-        assert!(err.contains("do not pass --client-id"), "{err}");
+        assert!(err.contains("remove `client_id`"), "{err}");
 
         // Ссылка на закрытый файл (так монтирует секреты Kubernetes) допускается.
         let link = dir.path().join("link");
@@ -173,10 +175,10 @@ mod tests {
         let err = load(&path, Some(&id)).unwrap_err().to_string();
         assert!(err.contains("larger than"), "{err}");
 
-        // Только секрет без --client-id — подсказка про флаг.
+        // Только секрет без `client_id` — подсказка про поле.
         let path = write(dir.path(), "plain", &value, 0o600);
         let err = load(&path, None).unwrap_err().to_string();
-        assert!(err.contains("--client-id"), "{err}");
+        assert!(err.contains("set `client_id`"), "{err}");
         assert!(!err.contains(&value), "{err}");
 
         // Ошибка разбора не повторяет содержимое файла.

@@ -12,10 +12,25 @@ fn secret() -> String {
 }
 
 fn run(config: &Path, args: &[&str], stdin: Option<&str>) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_appgallery-connect-mcp"))
+    run_with_profile(config, args, stdin, None)
+}
+
+/// `profile` — значение переменной с именем профиля.
+fn run_with_profile(
+    config: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    profile: Option<&str>,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_appgallery-connect-mcp"));
+    command
         .args(args)
         .env("APPGALLERY_CONNECT_MCP_CONFIG_DIR", config)
-        .env_remove("APPGALLERY_CONNECT_MCP_PROFILE")
+        .env_remove("APPGALLERY_CONNECT_MCP_PROFILE");
+    if let Some(profile) = profile {
+        command.env("APPGALLERY_CONNECT_MCP_PROFILE", profile);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -137,12 +152,7 @@ fn help_lists_no_secret_argument() {
     let output = run(dir.path(), &["connect", "--help"], None);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for flag in [
-        "--secret-file",
-        "--secret-stdin",
-        "--dry-run",
-        "--allow-write",
-    ] {
+    for flag in ["--secret-file", "--secret-stdin", "--dry-run"] {
         assert!(help.contains(flag), "{flag}: {help}");
     }
     assert!(!help.contains("--secret "), "{help}");
@@ -155,18 +165,34 @@ fn help_lists_no_secret_argument() {
 fn serve_reports_startup_errors_in_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path();
-    for (args, expected) in [
+    for (settings, args, expected) in [
         (
-            vec!["serve", "--toolsets", "nope"],
+            "toolsets = [\"nope\"]",
+            vec!["serve"],
             "unknown toolset `nope`",
         ),
-        (vec!["serve", "--profile", "bad name"], "profile"),
+        ("", vec!["serve", "--profile", "bad name"], "profile"),
+        ("timeout = 0", vec!["serve"], "`timeout`"),
+        ("log_level = \"=[\"", vec!["serve"], "invalid `log_level`"),
         (
-            vec!["serve", "--timeout", "0"],
-            "--timeout must be greater than 0",
+            "",
+            vec![
+                "serve",
+                "--profile",
+                "default",
+                "--http-config",
+                "http.toml",
+            ],
+            "cannot be used with --profile",
         ),
-        (vec!["serve", "--log-level", "=["], "invalid --log-level"),
+        (
+            "",
+            vec!["serve", "--http-config", "/no/http.toml"],
+            "/no/http.toml",
+        ),
     ] {
+        let text = format!("[profiles.default]\n{settings}\n");
+        std::fs::write(config.join("profiles.toml"), text).unwrap();
         let output = run(config, &args, None);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -175,6 +201,38 @@ fn serve_reports_startup_errors_in_stderr() {
         assert!(stderr.starts_with("error: "), "{args:?}: {stderr}");
         assert!(stderr.contains(expected), "{args:?}: {stderr}");
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
+/// Профиль из переменной окружения с `--http-config` — та же ошибка, что и `--profile`.
+#[test]
+fn profile_variable_conflicts_with_the_http_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["serve", "--http-config", "http.toml"];
+    let output = run_with_profile(dir.path(), &args, None, Some("default"));
+    assert_rejected(dir.path(), &output, "APPGALLERY_CONNECT_MCP_PROFILE");
+}
+
+/// Регистрация прежней версии: клиент без протокола MCP получает код 2 и сообщение в
+/// stderr, настройки не читаются.
+#[test]
+fn removed_flags_are_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path();
+    std::fs::write(config.join("profiles.toml"), "not toml").unwrap();
+    for (args, expected) in [
+        (vec!["serve", "--allow-write"], "appgallery-connect-mcp ui"),
+        (
+            vec!["serve", "--http", "--listen", "127.0.0.1:0"],
+            "--http-config",
+        ),
+    ] {
+        let output = run(config, &args, None);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
 }
 

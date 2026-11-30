@@ -152,7 +152,7 @@ pub async fn login(
     validate_profile_name(profile)?;
     // Всё, что можно проверить без входа, — до него.
     let saved = repo.get(profile)?;
-    let mut settings = saved.clone().unwrap_or_default();
+    let mut settings = saved.clone().unwrap_or_else(ProfileSettings::new_profile);
     let apps = default_apps(&args.default_apps)?;
     let packages = default_packages(&args.default_packages)?;
     if !apps.is_empty() {
@@ -483,7 +483,10 @@ pub async fn logout(
                 user_oauth::revoke(credentials, verifier.endpoints())
                     .await
                     .map_err(|err| {
-                        anyhow!("{err}. Nothing was removed; run the command again later")
+                        anyhow!(
+                            "{err}. The sign-in, the credentials and the profile were kept; \
+                             run the command again later"
+                        )
                     })?;
                 ui.say("The sign-in was revoked at HUAWEI ID.");
             }

@@ -8,6 +8,9 @@ use std::path::Path;
 use appgallery_connect_api::{
     ApiClientCredentials, MemoryStore, OAuthCredentials, Region, StoreError,
 };
+use mcp_kit::approval::testing::MemoryStore as Approvals;
+use mcp_kit::settings::{Limits, ProfileConfig};
+use mcp_kit::{AccessLevel, ProfileAccess};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -123,7 +126,9 @@ async fn login_status_logout() {
     assert_eq!(saved.region, Region::Ru);
     assert_eq!(saved.apps, ["100000001", "100000002"]);
     assert_eq!(saved.packages, ["com.example.app"]);
-    assert!(!saved.allow_write);
+    // Новый профиль: только чтение, наборы по запросу.
+    assert_eq!(saved.config(), ProfileSettings::new_profile().config());
+    assert_eq!(saved.config().access, ProfileAccess::read_only());
     let file = fs::read_to_string(s.repo.path()).unwrap();
     assert_clean(&file, "7248");
     assert!(!file.contains("secret"), "{file}");
@@ -133,6 +138,7 @@ async fn login_status_logout() {
     status(
         &s.store,
         &s.repo,
+        None,
         Some(&verifier),
         &mut ui,
         &status_args(Some("work"), true),
@@ -147,15 +153,23 @@ async fn login_status_logout() {
     assert!(out.contains("Credentials:  stored"), "{out}");
     assert!(out.contains("Check:        ok"), "{out}");
     assert!(out.contains("Default apps: 100000001, 100000002"), "{out}");
-    assert!(out.contains("Write:        no"), "{out}");
+    assert!(out.contains("Access:       read"), "{out}");
+    assert!(out.contains("Toolsets:     on demand"), "{out}");
     assert_clean(&out, "7248");
 
     // Без --check — без запроса.
     let before = server.received_requests().await.unwrap().len();
     let mut ui = ScriptedUi::default();
-    status(&s.store, &s.repo, None, &mut ui, &status_args(None, false))
-        .await
-        .unwrap();
+    status(
+        &s.store,
+        &s.repo,
+        None,
+        None,
+        &mut ui,
+        &status_args(None, false),
+    )
+    .await
+    .unwrap();
     assert!(
         ui.text().contains("Check:        not checked"),
         "{}",
@@ -164,9 +178,17 @@ async fn login_status_logout() {
     assert_eq!(server.received_requests().await.unwrap().len(), before);
 
     let mut ui = ScriptedUi::default();
-    logout(&s.store, &s.repo, &Verifier::new(), &mut ui, "work", false)
-        .await
-        .unwrap();
+    logout(
+        &s.store,
+        &s.repo,
+        None,
+        &Verifier::new(),
+        &mut ui,
+        "work",
+        false,
+    )
+    .await
+    .unwrap();
     assert!(ui.text().contains("removed from the system keychain"));
     assert!(ui.text().contains("Profile `work` removed"));
     assert!(!s.store.contains("work").unwrap());
@@ -177,6 +199,7 @@ async fn login_status_logout() {
     let err = status(
         &s.store,
         &s.repo,
+        None,
         Some(&verifier),
         &mut ui,
         &status_args(Some("work"), true),
@@ -190,6 +213,7 @@ async fn login_status_logout() {
     let err = status(
         &s.store,
         &s.repo,
+        None,
         None,
         &mut ScriptedUi::default(),
         &status_args(None, false),
@@ -508,6 +532,7 @@ async fn keychain_failures_leave_the_profile_untouched() {
         &FailingStore,
         &s.repo,
         None,
+        None,
         &mut ui,
         &status_args(None, false),
     )
@@ -522,6 +547,7 @@ async fn keychain_failures_leave_the_profile_untouched() {
     let err = logout(
         &FailingStore,
         &s.repo,
+        None,
         &Verifier::new(),
         &mut ScriptedUi::default(),
         "locked",
@@ -593,16 +619,22 @@ async fn status_of_all_profiles_and_logout_of_a_missing_one() {
     s.repo.upsert("empty", ProfileSettings::default()).unwrap();
 
     let mut ui = ScriptedUi::default();
-    let err = status(&s.store, &s.repo, None, &mut ui, &status_args(None, false))
-        .await
-        .unwrap_err();
+    let err = status(
+        &s.store,
+        &s.repo,
+        None,
+        None,
+        &mut ui,
+        &status_args(None, false),
+    )
+    .await
+    .unwrap_err();
     let out = ui.text();
     assert!(out.contains("Profile:      empty"), "{out}");
     assert!(out.contains("Profile:      ready"), "{out}");
     assert!(out.contains("Region:       de (Germany"), "{out}");
-    assert!(out.contains("Write:        yes"), "{out}");
-    assert!(out.contains("Delete:       yes"), "{out}");
-    assert!(out.contains("Toolsets:     apps,reviews"), "{out}");
+    assert!(out.contains("Access:       destructive"), "{out}");
+    assert!(out.contains("Toolsets:     apps, reviews"), "{out}");
     assert_clean(&out, "7777");
     let text = err.to_string();
     assert!(text.contains("profile `empty`"), "{text}");
@@ -614,6 +646,7 @@ async fn status_of_all_profiles_and_logout_of_a_missing_one() {
     status(
         &s.store,
         &s.repo,
+        None,
         None,
         &mut ui,
         &status_args(Some("loose"), false),
@@ -627,6 +660,7 @@ async fn status_of_all_profiles_and_logout_of_a_missing_one() {
     logout(
         &s.store,
         &s.repo,
+        None,
         &Verifier::new(),
         &mut ui,
         "nobody",
@@ -641,6 +675,7 @@ async fn status_of_all_profiles_and_logout_of_a_missing_one() {
         logout(
             &s.store,
             &s.repo,
+            None,
             &Verifier::new(),
             &mut ScriptedUi::default(),
             "bad name",
@@ -650,6 +685,254 @@ async fn status_of_all_profiles_and_logout_of_a_missing_one() {
         .is_err()
     );
     assert!(s.store.contains("ready").unwrap());
+}
+
+// ---------- Настройки сервера и одобрение ----------
+
+#[tokio::test]
+async fn login_keeps_the_settings_and_the_approval() {
+    let s = setup();
+    let config = ProfileConfig {
+        access: ProfileAccess::new(AccessLevel::Write, vec![s.dir.path().into()]),
+        toolsets: vec!["listing".into()],
+        dynamic_toolsets: false,
+        tools_file: vec![s.dir.path().join("my-tools.toml")],
+        limits: Limits {
+            timeout: Some(15),
+            max_response_bytes: Some(4096),
+            log_level: Some("debug".into()),
+        },
+    };
+    let mut settings = ProfileSettings::default();
+    settings.set_config(&config);
+    s.repo.upsert("work", settings).unwrap();
+
+    let file = s.secret_file("secret.txt", &client_secret("7248"));
+    let login_args = LoginArgs {
+        client_id: Some(client_id("7248")),
+        region: Some(Region::Sg),
+        no_verify: true,
+        ..args("work")
+    };
+    login(
+        &s.store,
+        &s.repo,
+        None,
+        &mut ScriptedUi::default(),
+        &login_args,
+        SecretSource::File(&file),
+    )
+    .await
+    .unwrap();
+    let saved = s.repo.get("work").unwrap().unwrap();
+    assert_eq!(saved.region, Region::Sg);
+    assert_eq!(saved.config(), config);
+}
+
+#[tokio::test]
+async fn logout_removes_the_approval_before_anything_else() {
+    for forget in [false, true] {
+        let s = setup();
+        let app = "100000001";
+        let settings = ProfileSettings {
+            allow_write: true,
+            projects: vec![PROJECT.into()],
+            app_secrets: vec![app.into()],
+            ..ProfileSettings::default()
+        };
+        let secret = appgallery_connect_api::AppCredentials::new(app, None, client_secret("app"));
+        s.store.set("work", &credentials("7248")).unwrap();
+        s.store
+            .set_oauth("work", &crate::testing::sign_in("7248"))
+            .unwrap();
+        s.store
+            .set_project("work", PROJECT, &credentials("prj"))
+            .unwrap();
+        s.store.set_app_secret("work", &secret.unwrap()).unwrap();
+        s.repo.upsert("work", settings.clone()).unwrap();
+        let access = settings.config().access;
+        let mut approvals = Approvals::default();
+        approvals.save("work", &access).unwrap();
+        approvals.save("other", &access).unwrap();
+        let server = MockServer::start().await;
+        let verifier = Verifier::with_base_url(&server.uri());
+
+        // Одобрение не удалилось — ничего не удалено и вход не отозван.
+        approvals.broken = true;
+        let mut ui = ScriptedUi::default();
+        let err = logout(
+            &s.store,
+            &s.repo,
+            Some(&approvals),
+            &verifier,
+            &mut ui,
+            "work",
+            forget,
+        )
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("nothing was removed"), "{err}");
+        assert!(err.contains("locked"), "{err}");
+        assert_eq!(ui.text(), "");
+        assert!(s.store.contains("work").unwrap());
+        assert!(s.store.contains_oauth("work").unwrap());
+        assert!(s.store.get_project("work", PROJECT).is_ok());
+        assert!(s.store.get_app_secret("work", app).is_ok());
+        assert_eq!(s.repo.get("work").unwrap(), Some(settings));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // Повтор после сбоя удаляет всё, чужое одобрение остаётся.
+        approvals.broken = false;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/v3/revoke"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(u64::from(forget))
+            .mount(&server)
+            .await;
+        logout(
+            &s.store,
+            &s.repo,
+            Some(&approvals),
+            &verifier,
+            &mut ScriptedUi::default(),
+            "work",
+            forget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(approvals.load("work").unwrap(), None);
+        assert!(approvals.load("other").unwrap().is_some());
+        assert!(!s.store.contains("work").unwrap());
+        assert!(!s.store.contains_oauth("work").unwrap());
+        assert!(s.store.get_project("work", PROJECT).is_err());
+        assert!(s.store.get_app_secret("work", app).is_err());
+        assert_eq!(s.repo.get("work").unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn logout_removes_the_approval_of_a_profile_missing_from_the_file() {
+    let s = setup();
+    let approvals = Approvals::default();
+    approvals
+        .save("work", &ProfileAccess::new(AccessLevel::Write, vec![]))
+        .unwrap();
+    let mut ui = ScriptedUi::default();
+    logout(
+        &s.store,
+        &s.repo,
+        Some(&approvals),
+        &Verifier::new(),
+        &mut ui,
+        "work",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(ui.text().contains("has no saved settings"), "{}", ui.text());
+    assert_eq!(approvals.load("work").unwrap(), None);
+}
+
+/// `auth status` профиля `work`: текст и ошибка команды.
+async fn status_of(s: &Setup, approvals: Option<&Approvals>) -> (String, String) {
+    let approvals = approvals.map(|store| store as &dyn ApprovalStore);
+    let mut ui = ScriptedUi::default();
+    let args = status_args(Some("work"), false);
+    let result = status(&s.store, &s.repo, approvals, None, &mut ui, &args).await;
+    let error = result.err().map(|err| err.to_string()).unwrap_or_default();
+    (ui.text(), error)
+}
+
+#[tokio::test]
+async fn status_shows_the_settings_in_effect() {
+    let s = setup();
+    s.store.set("work", &credentials("7248")).unwrap();
+    let (out, err) = status_of(&s, None).await;
+    assert_eq!(err, "");
+    for line in [
+        "Settings:     none in profiles.toml",
+        "Access:       read",
+        "Approval:     not used on this platform",
+        "Toolsets:     apps, releases, reviews (default)",
+        "Custom tools: 0 defined, 0 registered",
+        "tools.toml (not found)",
+        "Timeout:      60 s",
+        "Log level:    RUST_LOG, otherwise warn",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+
+    // Права действуют в пределах одобренных; файлы инструментов, каталоги и пределы — из
+    // профиля.
+    let dir = s.dir.path().canonicalize().unwrap();
+    let tools_file = dir.join("my-tools.toml");
+    fs::write(&tools_file, crate::cli::tools::tests::SAMPLE).unwrap();
+    let mut settings = ProfileSettings::default();
+    settings.set_config(&ProfileConfig {
+        access: ProfileAccess::new(AccessLevel::Destructive, vec![dir.clone()]),
+        toolsets: vec!["reviews".into()],
+        dynamic_toolsets: true,
+        tools_file: vec![tools_file.clone()],
+        limits: Limits {
+            timeout: Some(15),
+            max_response_bytes: Some(4096),
+            log_level: Some("info".into()),
+        },
+    });
+    s.repo.upsert("work", settings).unwrap();
+    let approvals = Approvals::default();
+    approvals
+        .save("work", &ProfileAccess::new(AccessLevel::Write, vec![dir]))
+        .unwrap();
+    let (out, err) = status_of(&s, Some(&approvals)).await;
+    assert_eq!(err, "");
+    for line in [
+        "Access:       write",
+        "Approval:     only `write",
+        "Warning:      ",
+        "Toolsets:     reviews (and others on demand)",
+        "Timeout:      15 s",
+        "Max response: 4096 bytes",
+        "Log level:    info",
+        &tools_file.display().to_string(),
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    assert_clean(&out, "7248");
+}
+
+#[tokio::test]
+async fn status_shows_settings_that_stop_the_server() {
+    let s = setup();
+    s.store.set("work", &credentials("7248")).unwrap();
+    let missing = s.dir.path().join("missing.toml");
+    let cases = [
+        (
+            ProfileConfig {
+                toolsets: vec!["nope".into()],
+                ..ProfileConfig::default()
+            },
+            "unknown toolset `nope`",
+        ),
+        (
+            ProfileConfig {
+                tools_file: vec![missing],
+                ..ProfileConfig::default()
+            },
+            "cannot read the custom tools file",
+        ),
+    ];
+    for (config, expected) in cases {
+        let mut settings = ProfileSettings::default();
+        settings.set_config(&config);
+        s.repo.upsert("work", settings).unwrap();
+        let (out, err) = status_of(&s, None).await;
+        assert!(out.contains("Tools:        unknown"), "{out}");
+        assert!(err.contains(expected), "{err}");
+        assert!(err.contains("`appgallery-connect-mcp ui`"), "{err}");
+        assert!(!err.contains("auth login"), "{err}");
+    }
 }
 
 // ---------- API-клиенты проектов ----------
@@ -759,6 +1042,7 @@ async fn project_add_from_credential_file_stores_after_a_token() {
     status(
         &s.store,
         &s.repo,
+        None,
         Some(&verifier),
         &mut ui,
         &status_args(Some("work"), true),
@@ -963,6 +1247,7 @@ async fn project_add_with_client_id_and_secret_and_logout() {
         &s.store,
         &s.repo,
         None,
+        None,
         &mut ScriptedUi::default(),
         &status_args(Some("work"), false),
     )
@@ -980,9 +1265,17 @@ async fn project_add_with_client_id_and_secret_and_logout() {
     // Выход удаляет и клиентов проектов.
     s.store.set_project("work", PROJECT, &expected).unwrap();
     let mut ui = ScriptedUi::default();
-    logout(&s.store, &s.repo, &Verifier::new(), &mut ui, "work", false)
-        .await
-        .unwrap();
+    logout(
+        &s.store,
+        &s.repo,
+        None,
+        &Verifier::new(),
+        &mut ui,
+        "work",
+        false,
+    )
+    .await
+    .unwrap();
     assert!(s.store.get_project("work", PROJECT).is_err());
     assert!(!s.store.contains("work").unwrap());
     assert!(

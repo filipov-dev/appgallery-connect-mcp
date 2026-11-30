@@ -302,7 +302,7 @@ async fn save_to_outside_the_allowed_directories_is_rejected_before_the_request(
         let message = text(&result);
         assert!(message.contains(expected), "{message}");
         if expected.starts_with("outside") {
-            assert!(message.contains("--allow-path"), "{message}");
+            assert!(message.contains("`allow_path`"), "{message}");
         }
     }
     let missing_dir = f.file("missing/report.csv");

@@ -1,15 +1,16 @@
 //! `appgallery-connect-mcp tools` — инструменты, которые зарегистрирует `serve`, и
 //! пользовательские инструменты из `tools.toml`.
 //!
-//! `tools list` печатает таблицу инструментов для заданных уровня доступа и наборов — те же
-//! флаги, что у `serve`, но без профиля, учётных данных и сети: таблица операций встроена в
-//! бинарник. `tools check` проверяет файлы пользовательских инструментов.
+//! `tools list` печатает таблицу инструментов для настроек профиля: наборы, файлы
+//! пользовательских инструментов и действующие права те же, что у `serve`, но без учётных
+//! данных и сети: таблица операций встроена в бинарник. `tools check` проверяет файлы
+//! пользовательских инструментов.
 //!
 //! Файл пользователя `tools.toml` лежит в каталоге конфигурации рядом с `profiles.toml`
 //! (`~/.config/appgallery-connect-mcp/tools.toml`, `APPGALLERY_CONNECT_MCP_CONFIG_DIR`,
 //! `%APPDATA%` на Windows) и читается всегда, если он есть. Другие файлы (например, из
-//! репозитория проекта) — только по явному `--tools-file`: файл из клонированного
-//! репозитория — недоверенный ввод и не должен молча добавлять инструменты.
+//! репозитория проекта) — только из настроек профиля (`tools_file`): файл из
+//! клонированного репозитория — недоверенный ввод и не должен молча добавлять инструменты.
 //!
 //! Проверку определений и имён выполняет ядро (`appgallery_connect_mcp_core::custom`):
 //! имена составных инструментов зарезервированы так же, как имена операций.
@@ -19,11 +20,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use appgallery_connect_mcp_core::custom::check_names;
 use appgallery_connect_mcp_core::{
-    CustomTool, CustomToolsFile, ServerOptions, ToolKind, ToolRegistry, access_from_flags,
-    access_name, composite, normalize_toolsets,
+    CustomTool, CustomToolsFile, ToolKind, ToolRegistry, access_name, composite,
 };
 use clap::{Args, Subcommand};
+use mcp_kit::approval::{self, ApprovalStore};
 
+use crate::cli::ProfileArg;
+use crate::cli::serve::ServeSettings;
+use crate::clients::EXE_STEM;
 use crate::profiles::ProfileRepo;
 
 /// Имя файла пользовательских инструментов в каталоге конфигурации.
@@ -34,45 +38,33 @@ const COMPOSITE_TOOLSET: &str = "-";
 
 #[derive(Debug, Subcommand)]
 pub enum ToolsCommand {
-    /// List the tools `serve` registers with the given access level, toolsets and custom
-    /// tools.
+    /// List the tools `serve` registers for the profile, including custom tools (no
+    /// credentials and no network).
     List(ListArgs),
-    /// Validate custom tool files: operations, fixed arguments, `jq` filters and names.
-    Check(FilesArgs),
+    /// Validate the custom tool files of the profile: operations, fixed arguments, `jq`
+    /// filters and names.
+    Check(CheckArgs),
 }
 
 #[derive(Debug, Args)]
 #[command(after_help = "\
-The flags mean the same as for `serve`, but profile settings are not read: without flags the \
-list shows the read-only tools of the default toolsets. Tools above the access level or \
-outside the toolsets are not registered by the server. Custom tools come from the user file \
-tools.toml next to profiles.toml and from --tools-file files; they belong to the toolset of \
-their operation and are marked `(custom: <operation>)`. Composite tools (several API calls \
-for one task) show `(composite)` instead of a path.")]
+The access, toolsets, directories and custom tools are those of the profile, as for `serve`: \
+change them with `appgallery-connect-mcp ui`. On macOS only the approved access counts. Tools \
+above the access level or outside the toolsets are not registered by the server. Custom tools \
+come from the user file tools.toml next to profiles.toml and from the tools files of the \
+profile; they belong to the toolset of their operation and are marked `(custom: \
+<operation>)`. Composite tools (several API calls for one task) show `(composite)` instead of \
+a path. The list ends with the directories the server allows for local files.")]
 pub struct ListArgs {
-    /// Include tools that create or change data.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Include tools whose effect reaches users or money or cannot be undone (implies
-    /// --allow-write).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets, or `all` [default: apps,releases,reviews].
-    /// With --dynamic-toolsets: the toolsets enabled at start [default: none].
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Show the tools the server starts with when toolsets are enabled on demand.
-    #[arg(long)]
-    pub dynamic_toolsets: bool,
     #[command(flatten)]
-    pub files: FilesArgs,
+    pub profile: ProfileArg,
 }
 
 #[derive(Debug, Args)]
 #[command(after_help = "\
 The user file tools.toml next to profiles.toml (~/.config/appgallery-connect-mcp/tools.toml, \
-%APPDATA%\\appgallery-connect-mcp\\tools.toml on Windows) is always read when it exists. Pass \
-the same --tools-file options as to `serve` to include more files.
+%APPDATA%\\appgallery-connect-mcp\\tools.toml on Windows) is always read when it exists. More \
+files are set for the profile with `appgallery-connect-mcp ui` (tab 2, Settings, key `t`).
 
 Format:
 
@@ -86,33 +78,54 @@ Format:
   appId = \"100000001\"
 
 `operation` is the tool name of an AppGallery Connect API operation (`get_app_info`) or its \
-operationId (`publishing.appInfo.get`), see `appgallery-connect-mcp tools list --toolsets all \
---allow-destructive`; `args` are fixed arguments of that tool, which the agent cannot \
-override; `jq` is an optional filter for the response. A custom tool has the access level and \
-the toolset of its operation. Names of operations, composite tools and other built-in tools \
-cannot be reused.")]
-pub struct FilesArgs {
-    /// Additional custom tools file, as passed to `serve --tools-file`. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
+operationId (`publishing.appInfo.get`), see the `api_search` tool, for example \
+`appgallery-connect-mcp call api_search query=reviews`; `args` are fixed arguments of that \
+tool, which the agent cannot override; `jq` is an optional filter for the response. A custom \
+tool has the access level and the toolset of its operation. Names of operations, composite \
+tools and other built-in tools cannot be reused.")]
+pub struct CheckArgs {
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 pub fn run(command: ToolsCommand) -> anyhow::Result<()> {
     let repo = ProfileRepo::open_default()?;
-    let default = user_tools_file(&repo);
     match command {
         ToolsCommand::List(args) => {
-            let custom = load(Some(&default), &args.files.tools_file)?;
-            let options = options(&args, custom)?;
-            let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
-            print!("{}", render(&registry, &options.custom_tools));
+            let approvals = approval::platform_store(EXE_STEM);
+            print!(
+                "{}",
+                list(&args.profile.profile, &repo, approvals.as_deref())?
+            );
         }
-        ToolsCommand::Check(args) => {
-            let tools = load(Some(&default), &args.tools_file)?;
-            print!("{}", check_report(&tools, &default, &args.tools_file));
-        }
+        ToolsCommand::Check(args) => print!("{}", check(&args.profile.profile, &repo)?),
     }
     Ok(())
+}
+
+/// `tools list`: инструменты, которые `serve` зарегистрирует для профиля.
+fn list(
+    profile: &str,
+    repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
+) -> anyhow::Result<String> {
+    let settings = ServeSettings::load(Some(profile), repo, approvals)?;
+    let preview = settings.preview(repo)?;
+    settings.print_warning();
+    let mut out = render(&preview.registry, &preview.options.custom_tools);
+    out.push_str(&format!(
+        "Local files: {}\n",
+        preview.files.describe_roots()
+    ));
+    Ok(out)
+}
+
+/// `tools check`: файлы пользовательских инструментов профиля.
+fn check(profile: &str, repo: &ProfileRepo) -> anyhow::Result<String> {
+    let files = repo.settings(profile)?.tools_file;
+    let default = user_tools_file(repo);
+    let tools = load(Some(&default), &files)?;
+    Ok(check_report(&tools, &default, &files))
 }
 
 /// Файл пользователя: `tools.toml` в каталоге файла профилей.
@@ -154,17 +167,6 @@ fn load_file(path: &Path) -> anyhow::Result<Vec<CustomTool>> {
         .into_iter()
         .map(|def| CustomTool::compile(def, &source).map_err(|err| anyhow!(err)))
         .collect()
-}
-
-fn options(args: &ListArgs, custom_tools: Vec<CustomTool>) -> anyhow::Result<ServerOptions> {
-    let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-    Ok(ServerOptions {
-        max_access: access_from_flags(args.allow_write, args.allow_destructive),
-        toolsets: (!toolsets.is_empty()).then_some(toolsets),
-        dynamic_toolsets: args.dynamic_toolsets,
-        custom_tools,
-        ..ServerOptions::default()
-    })
 }
 
 /// Таблица `TOOL ACCESS TOOLSET GROUP METHOD PATH`, отсортированная по набору и имени.
@@ -320,8 +322,8 @@ fn render_custom(tools: &[CustomTool]) -> String {
         ));
     }
     out.push_str(
-        "\nTools above the server's access level (--allow-write, --allow-destructive) or \
-         outside its toolsets are not registered.\n",
+        "\nTools above the access level of the profile or outside its toolsets are not \
+         registered (see `appgallery-connect-mcp ui`).\n",
     );
     out
 }
@@ -360,8 +362,10 @@ fn check_report(tools: &[CustomTool], default: &Path, extra: &[PathBuf]) -> Stri
 #[cfg(test)]
 pub(crate) mod tests {
     use appgallery_connect_api::AccessLevel;
+    use mcp_kit::approval::testing::MemoryStore;
 
     use super::*;
+    use crate::profiles::ProfileSettings;
 
     pub(crate) const SAMPLE: &str = r#"
 [[tools]]
@@ -388,24 +392,26 @@ appId = "100000001"
         path
     }
 
-    fn list_with(args: &[&str], custom: Vec<CustomTool>) -> String {
-        #[derive(Debug, clap::Parser)]
-        struct Wrapper {
-            #[command(subcommand)]
-            command: ToolsCommand,
-        }
-        use clap::Parser;
-        let mut argv = vec!["tools", "list"];
-        argv.extend_from_slice(args);
-        let ToolsCommand::List(args) = Wrapper::try_parse_from(argv).unwrap().command else {
-            panic!("expected tools list");
-        };
-        let options = options(&args, custom).unwrap();
-        render(&ToolRegistry::new(&options).unwrap(), &options.custom_tools)
+    /// Каталог профилей с профилем `ci`.
+    fn repo_with(settings: ProfileSettings) -> (tempfile::TempDir, ProfileRepo) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        repo.upsert("ci", settings).unwrap();
+        (dir, repo)
     }
 
-    fn list(args: &[&str]) -> String {
-        list_with(args, Vec::new())
+    fn list_for(settings: ProfileSettings) -> String {
+        let (_dir, repo) = repo_with(settings);
+        list("ci", &repo, None).unwrap()
+    }
+
+    fn settings(write: bool, destructive: bool, toolsets: &[&str]) -> ProfileSettings {
+        ProfileSettings {
+            allow_write: write,
+            allow_destructive: destructive,
+            toolsets: toolsets.iter().map(|s| (*s).to_owned()).collect(),
+            ..ProfileSettings::default()
+        }
     }
 
     fn row(text: &str, name: &str) -> String {
@@ -417,7 +423,7 @@ appId = "100000001"
 
     #[test]
     fn lists_registered_tools() {
-        let text = list(&[]);
+        let text = list_for(settings(false, false, &[]));
         assert!(text.starts_with("TOOL "), "{text}");
         let info = row(&text, "get_app_info");
         assert!(
@@ -427,30 +433,50 @@ appId = "100000001"
         assert!(info.ends_with("GET /api/publish/v2/app-info"), "{info}");
         assert!(!text.contains("update_app_info"), "{text}");
         assert!(text.contains("access: read-only; toolsets: apps,releases,reviews"));
+        assert!(text.contains("\nLocal files: "), "{text}");
 
-        let text = list(&["--allow-write", "--toolsets", "listing"]);
+        let text = list_for(settings(true, false, &["listing"]));
         assert!(row(&text, "update_app_info").contains(" write "));
         assert!(!text.contains("delete_app_language_info"), "{text}");
         assert!(!text.contains("get_app_info"), "{text}");
 
-        let text = list(&["--allow-destructive", "--toolsets", "all"]);
+        let text = list_for(settings(false, true, &["all"]));
         assert!(text.contains("delete_app_language_info"), "{text}");
         assert!(text.contains("list_certificates"), "{text}");
 
-        let text = list(&["--dynamic-toolsets"]);
+        let text = list_for(ProfileSettings::new_profile());
         assert!(row(&text, "enable_toolset").contains("no API call"));
         assert!(!text.contains("get_app_info"), "{text}");
         assert!(text.contains("toolsets: none (more with"), "{text}");
-        let text = list(&["--dynamic-toolsets", "--toolsets", "reviews"]);
+        let text = list_for(ProfileSettings {
+            toolsets: vec!["reviews".into()],
+            ..ProfileSettings::new_profile()
+        });
         assert!(text.contains("list_reviews"), "{text}");
     }
 
     #[test]
+    fn list_counts_only_approved_access_and_checks_settings() {
+        let (_dir, repo) = repo_with(settings(true, false, &["listing"]));
+        let approvals = MemoryStore::default();
+        let text = list("ci", &repo, Some(&approvals)).unwrap();
+        assert!(text.contains("access: read-only"), "{text}");
+        assert!(!text.contains("update_app_info"), "{text}");
+
+        repo.upsert("ci", settings(false, false, &["nope"]))
+            .unwrap();
+        let err = format!("{:#}", list("ci", &repo, None).unwrap_err());
+        assert!(
+            err.contains("unknown toolset `nope`") && err.contains("appgallery-connect-mcp ui"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn lists_custom_tools() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(dir.path(), "tools.toml", SAMPLE);
-        let custom = load(Some(&path), &[]).unwrap();
-        let text = list_with(&[], custom.clone());
+        let (dir, repo) = repo_with(settings(false, false, &[]));
+        write(dir.path(), "tools.toml", SAMPLE);
+        let text = list("ci", &repo, None).unwrap();
         let line = row(&text, "main_app_languages");
         assert!(
             line.contains(" apps ") && line.contains("(custom: get_app_info)"),
@@ -463,18 +489,46 @@ appId = "100000001"
         );
 
         // Набор `listing` не включён — инструмент записи не регистрируется и на сервере записи.
-        let text = list_with(&["--allow-write"], custom.clone());
+        repo.upsert("ci", settings(true, false, &[])).unwrap();
+        let text = list("ci", &repo, None).unwrap();
         assert!(!text.contains("rename_main_app "), "{text}");
         assert!(
             text.contains("1 custom tool(s) of toolsets that are not enabled"),
             "{text}"
         );
-        let text = list_with(&["--allow-write", "--toolsets", "listing"], custom);
+        repo.upsert("ci", settings(true, false, &["listing"]))
+            .unwrap();
+        let text = list("ci", &repo, None).unwrap();
         let line = row(&text, "rename_main_app");
         assert!(
             line.contains(" write ") && line.contains(" listing "),
             "{line}"
         );
+    }
+
+    #[test]
+    fn checks_files_of_the_profile() {
+        let (dir, repo) = repo_with(ProfileSettings::default());
+        let text = check("ci", &repo).unwrap();
+        assert!(text.contains("tools.toml does not exist"), "{text}");
+        assert!(text.contains("No custom tools defined"), "{text}");
+
+        let extra = write(dir.path(), "project.toml", SAMPLE);
+        let with_file = |path: PathBuf| ProfileSettings {
+            tools_file: vec![path],
+            ..ProfileSettings::default()
+        };
+        repo.upsert("ci", with_file(extra)).unwrap();
+        let text = check("ci", &repo).unwrap();
+        assert!(text.contains("project.toml: OK, 2 tool(s)"), "{text}");
+        // Другой профиль этот файл не читает.
+        let text = check("other", &repo).unwrap();
+        assert!(!text.contains("project.toml"), "{text}");
+
+        repo.upsert("ci", with_file(dir.path().join("missing.toml")))
+            .unwrap();
+        let err = check("ci", &repo).unwrap_err().to_string();
+        assert!(err.contains("missing.toml"), "{err}");
     }
 
     #[test]
@@ -553,7 +607,7 @@ appId = "100000001"
         let err = load(None, &[missing]).unwrap_err().to_string();
         assert!(err.contains("cannot read"), "{err}");
 
-        // Файл пользователя, переданный ещё и через `--tools-file`, читается один раз.
+        // Файл пользователя, указанный ещё и в `tools_file`, читается один раз.
         let user = write(dir.path(), "tools.toml", SAMPLE);
         assert_eq!(
             load(Some(&user), std::slice::from_ref(&user))

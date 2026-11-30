@@ -6,7 +6,8 @@
 use std::fs;
 
 use appgallery_connect_api::MemoryStore;
-use mcp_kit::approval::testing::{FakePresence, MemoryStore as MemoryApprovals};
+use mcp_kit::settings::{Limits, ProfileConfig};
+use mcp_kit::{AccessLevel, ProfileAccess};
 use wiremock::MockServer;
 
 use super::*;
@@ -30,8 +31,6 @@ struct Fixture {
     runner: FakeRunner,
     ui: ScriptedUi,
     codex_home: PathBuf,
-    /// Одобрение прав, как на macOS; `None` — как на Linux и Windows.
-    approval: Option<(MemoryApprovals, FakePresence)>,
 }
 
 impl Fixture {
@@ -45,7 +44,6 @@ impl Fixture {
             runner: FakeRunner::default(),
             ui: ScriptedUi::default(),
             codex_home: dir.path().join("codex"),
-            approval: None,
             dir,
         }
     }
@@ -85,12 +83,7 @@ impl Fixture {
             (None, true) => SecretSource::Reader(&mut reader),
             (None, false) => SecretSource::Prompt,
         };
-        let approval = self
-            .approval
-            .as_ref()
-            .map(|(store, presence)| (store as &dyn ApprovalStore, presence as &dyn Presence));
         let mut env = ConnectEnv {
-            approval,
             store: &self.store,
             repo: &self.repo,
             verifier: (!self.no_verify).then_some(&verifier),
@@ -155,11 +148,6 @@ fn args(client: ClientKind) -> ConnectArgs {
         secret_stdin: false,
         default_apps: Vec::new(),
         default_packages: Vec::new(),
-        allow_write: false,
-        allow_destructive: false,
-        toolsets: Vec::new(),
-        no_dynamic_toolsets: false,
-        allow_paths: Vec::new(),
         yes: false,
         force: false,
         dry_run: false,
@@ -205,13 +193,8 @@ fn codex_entry(config: &str, name: &str) -> (String, Vec<String>) {
 #[tokio::test]
 async fn first_codex_run_with_flags_stores_credentials_and_writes_config() {
     let mut fx = Fixture::new().await;
-    let builds = fx.dir.path().join("builds");
-    fs::create_dir(&builds).unwrap();
     let mut args = with_flags(args(ClientKind::Codex), &fx, GOOD);
     args.region = Some(Region::Ru);
-    args.allow_write = true;
-    args.toolsets = vec!["apps".into(), " ".into(), "apps".into(), "releases".into()];
-    args.allow_paths = vec![builds.clone(), builds.clone()];
     args.default_apps = vec!["100000001".into()];
     args.yes = true;
 
@@ -222,26 +205,19 @@ async fn first_codex_run_with_flags_stores_credentials_and_writes_config() {
     assert_eq!(settings.region, Region::Ru);
     assert_eq!(settings.apps, ["100000001"]);
     assert_eq!(settings.client.as_deref(), Some("codex"));
-    assert!(settings.allow_write && !settings.allow_destructive);
-    // Каталоги — в правах профиля, канонизированные и без повторов.
-    assert_eq!(settings.allow_path, [builds.canonicalize().unwrap()]);
-    assert_eq!(settings.toolsets, ["apps", "releases"]);
-    assert!(settings.dynamic_toolsets);
+    // Новый профиль: только чтение, наборы по запросу.
+    assert_eq!(
+        settings.config(),
+        ProfileConfig {
+            dynamic_toolsets: true,
+            ..ProfileConfig::default()
+        }
+    );
 
     let config = fx.codex_config().unwrap();
     let (command, serve_args) = codex_entry(&config, "appgallery");
     assert_eq!(command, TEST_EXE);
-    assert_eq!(
-        serve_args,
-        [
-            "serve",
-            "--profile",
-            "default",
-            "--toolsets",
-            "apps,releases",
-            "--dynamic-toolsets"
-        ]
-    );
+    assert_eq!(serve_args, ["serve", "--profile", "default"]);
     // В записи клиента только команда и аргументы: ни `env`, ни секрета.
     assert_eq!(
         codex_servers(&config)["appgallery"]
@@ -256,6 +232,7 @@ async fn first_codex_run_with_flags_stores_credentials_and_writes_config() {
     assert!(out.contains("Region: ru (Russia"), "{out}");
     assert!(out.contains("Credentials work"), "{out}");
     assert!(out.contains("saved in the system keychain"), "{out}");
+    assert!(out.contains("`appgallery-connect-mcp ui`"), "{out}");
     fx.assert_clean(GOOD);
     assert!(fx.runner.calls.is_empty());
 }
@@ -296,7 +273,7 @@ async fn interactive_run_explains_how_to_create_an_api_client() {
     assert!(config.contains("[mcp_servers.agc-work]"), "{config}");
     assert_eq!(
         codex_entry(&config, "agc-work").1,
-        ["serve", "--profile", "work", "--dynamic-toolsets"]
+        ["serve", "--profile", "work"]
     );
     fx.assert_clean(GOOD);
 }
@@ -343,8 +320,7 @@ async fn failed_check_stores_nothing_and_registers_nothing() {
 async fn rerun_reuses_working_credentials_and_changes_nothing_the_second_time() {
     let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
     fx.ui = ScriptedUi::answering(&["y"], &[]);
-    let mut args = args(ClientKind::Codex);
-    args.allow_destructive = true;
+    let args = args(ClientKind::Codex);
     fx.connect(&args).await.unwrap();
 
     // Ни идентификатора, ни секрета: только запись конфига.
@@ -354,13 +330,12 @@ async fn rerun_reuses_working_credentials_and_changes_nothing_the_second_time() 
     assert!(out.contains("The stored credentials work"), "{out}");
     assert_eq!(fx.store.get(DEFAULT_PROFILE).unwrap(), credentials(GOOD));
     let settings = fx.settings(DEFAULT_PROFILE);
-    assert!(settings.allow_write && settings.allow_destructive);
-    // Несвязанные настройки профиля сохраняются.
+    // Настройки профиля сохраняются.
     assert_eq!(settings.packages, ["com.example.app"]);
     let config = fx.codex_config().unwrap();
     assert_eq!(
         codex_entry(&config, "appgallery").1,
-        ["serve", "--profile", "default", "--dynamic-toolsets"]
+        ["serve", "--profile", "default"]
     );
 
     // Ещё раз без терминала и без --yes: без вопросов, конфиг не меняется.
@@ -412,117 +387,98 @@ async fn no_verify_stores_unchecked_credentials() {
 }
 
 #[tokio::test]
-async fn access_flags_change_the_profile_not_the_registration() {
-    let cases = [(false, false), (true, false), (false, true), (true, true)];
-    for (write, destructive) in cases {
-        let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
-        let mut args = args(ClientKind::Codex);
-        args.allow_write = write;
-        args.allow_destructive = destructive;
-        args.yes = true;
-        fx.connect(&args).await.unwrap();
-
-        let settings = fx.settings(DEFAULT_PROFILE);
-        assert_eq!(settings.allow_write, write || destructive);
-        assert_eq!(settings.allow_destructive, destructive);
-
-        let config = fx.codex_config().unwrap();
-        assert_eq!(
-            codex_entry(&config, "appgallery").1,
-            ["serve", "--profile", "default", "--dynamic-toolsets"]
-        );
-    }
-
-    // Без флагов права профиля не меняются.
+async fn settings_of_an_existing_profile_are_kept() {
     let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
+    let config = ProfileConfig {
+        access: ProfileAccess::new(AccessLevel::Destructive, vec![fx.dir.path().into()]),
+        toolsets: vec!["reviews".into()],
+        dynamic_toolsets: false,
+        tools_file: vec![fx.dir.path().join("my-tools.toml")],
+        limits: Limits {
+            timeout: Some(15),
+            max_response_bytes: Some(4096),
+            log_level: Some("info".into()),
+        },
+    };
     let mut settings = fx.settings(DEFAULT_PROFILE);
-    settings.allow_write = true;
-    settings.allow_path = vec![fx.dir.path().to_path_buf()];
-    fx.repo.upsert(DEFAULT_PROFILE, settings.clone()).unwrap();
+    settings.set_config(&config);
+    fx.repo.upsert(DEFAULT_PROFILE, settings).unwrap();
+
+    // Сохранённый и новый API-клиент, другой регион: настройки сервера прежние.
     let mut args = args(ClientKind::Codex);
     args.yes = true;
-    fx.connect(&args).await.unwrap();
-    let after = fx.settings(DEFAULT_PROFILE);
-    assert!(after.allow_write && !after.allow_destructive);
-    assert_eq!(after.allow_path, settings.allow_path);
-
-    // Только --allow-path: уровень прежний, каталоги новые.
-    let builds = fx.dir.path().join("builds");
-    fs::create_dir(&builds).unwrap();
-    args.allow_paths = vec![builds.clone()];
-    fx.connect(&args).await.unwrap();
-    let after = fx.settings(DEFAULT_PROFILE);
-    assert!(after.allow_write && !after.allow_destructive);
-    assert_eq!(after.allow_path, [builds.canonicalize().unwrap()]);
-}
-
-#[tokio::test]
-async fn raising_access_needs_approval_on_macos() {
-    let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
-    fx.approval = Some((MemoryApprovals::default(), FakePresence::new(false)));
-    let mut args = args(ClientKind::Codex);
-    args.allow_destructive = true;
-    args.yes = true;
-    fx.connect(&args).await.unwrap();
-    // Отказ: права прежние, но профиль и регистрация сохранены.
-    let settings = fx.settings(DEFAULT_PROFILE);
-    assert!(!settings.allow_write && !settings.allow_destructive);
-    let text = fx.ui.text();
-    assert!(text.contains("The access was not changed"), "{text}");
-    assert!(
-        text.contains(&format!(
-            "`appgallery-connect-mcp ui` (profile `{DEFAULT_PROFILE}`)"
-        )),
-        "{text}"
-    );
-    assert_eq!(settings.client.as_deref(), Some("codex"));
-    assert!(fx.codex_config().is_some());
-
-    fx.approval = Some((MemoryApprovals::default(), FakePresence::new(true)));
-    fx.ui = ScriptedUi::default();
-    fx.connect(&args).await.unwrap();
-    assert!(fx.settings(DEFAULT_PROFILE).allow_destructive);
-    let (approvals, presence) = fx.approval.as_ref().unwrap();
-    assert_eq!(presence.asked.get(), 1);
+    let mut new_client = with_flags(args.clone(), &fx, GOOD);
+    new_client.region = Some(Region::Sg);
+    for (args, region) in [(args, Region::Cn), (new_client, Region::Sg)] {
+        fx.connect(&args).await.unwrap();
+        let saved = fx.settings(DEFAULT_PROFILE);
+        assert_eq!(saved.region, region);
+        assert_eq!(saved.config(), config);
+        assert_eq!(saved.packages, ["com.example.app"]);
+    }
+    assert!(fx.ui.questions.is_empty(), "{:?}", fx.ui.questions);
     assert_eq!(
-        approvals.load(DEFAULT_PROFILE).unwrap().unwrap().level,
-        AccessLevel::Destructive
+        codex_entry(&fx.codex_config().unwrap(), "appgallery").1,
+        ["serve", "--profile", "default"]
     );
-    assert!(
-        fx.ui.text().contains("approved on this Mac"),
-        "{}",
-        fx.ui.text()
-    );
-
-    // Понижение — без запроса.
-    args.allow_destructive = false;
-    args.allow_write = true;
-    fx.ui = ScriptedUi::default();
-    fx.connect(&args).await.unwrap();
-    let settings = fx.settings(DEFAULT_PROFILE);
-    assert!(settings.allow_write && !settings.allow_destructive);
-    assert_eq!(fx.approval.as_ref().unwrap().1.asked.get(), 1);
 }
 
 #[tokio::test]
-async fn no_dynamic_toolsets_lists_every_tool_at_start() {
-    let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
+async fn own_entry_with_old_flags_is_replaced_without_force() {
+    let old = [
+        "serve",
+        "--profile",
+        "default",
+        "--allow-write",
+        "--allow-path",
+        "/srv",
+        "--dynamic-toolsets",
+    ];
     let mut args = args(ClientKind::Codex);
-    args.no_dynamic_toolsets = true;
     args.yes = true;
+
+    let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
+    fs::create_dir_all(&fx.codex_home).unwrap();
+    fs::write(
+        codex::config_path(&fx.codex_home),
+        format!(
+            "[mcp_servers.appgallery]\ncommand = {TEST_EXE:?}\nargs = {old:?}\n\
+             tool_timeout_sec = 30  # keep\nenv = {{ RUST_LOG = \"info\" }}\n"
+        ),
+    )
+    .unwrap();
     fx.connect(&args).await.unwrap();
-    assert!(!fx.settings(DEFAULT_PROFILE).dynamic_toolsets);
     let config = fx.codex_config().unwrap();
+    assert_eq!(codex_servers(&config).len(), 1);
     assert_eq!(
         codex_entry(&config, "appgallery").1,
         ["serve", "--profile", "default"]
     );
+    assert!(
+        config.contains("tool_timeout_sec = 30  # keep\nenv = { RUST_LOG = \"info\" }"),
+        "{config}"
+    );
 
-    // Повторный запуск по умолчанию включает динамические наборы снова.
-    args.no_dynamic_toolsets = false;
+    let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
+    fx.runner.results = [
+        claude::CommandOutput {
+            success: true,
+            ..Default::default()
+        },
+        exists(),
+        get_output(TEST_EXE, &old),
+    ]
+    .into();
+    args.client = ClientKind::ClaudeCode;
     fx.connect(&args).await.unwrap();
-    assert!(fx.settings(DEFAULT_PROFILE).dynamic_toolsets);
-    assert!(fx.codex_config().unwrap().contains("--dynamic-toolsets"));
+    assert_eq!(
+        fx.runner.calls[3],
+        claude::remove_args(Scope::User, "appgallery")
+    );
+    assert_eq!(
+        fx.runner.calls[4].last().map(String::as_str),
+        Some("default")
+    );
 }
 
 #[tokio::test]
@@ -543,7 +499,6 @@ async fn silent_mode_asks_nothing_and_writes_the_config() {
             ui: &mut ui,
             exe: PathBuf::from(TEST_EXE),
             codex_home: fx.codex_home.clone(),
-            approval: None,
         };
         connect(&mut env, &silent, SecretSource::Prompt)
             .await
@@ -565,7 +520,6 @@ async fn silent_mode_asks_nothing_and_writes_the_config() {
         ui: &mut ui,
         exe: PathBuf::from(TEST_EXE),
         codex_home: fx.codex_home.clone(),
-        approval: None,
     };
     connect(&mut env, &silent, SecretSource::File(&path))
         .await
@@ -632,14 +586,16 @@ async fn dry_run_changes_nothing() {
     let mut fx = Fixture::new().await;
     let mut args = args(ClientKind::Codex);
     args.dry_run = true;
-    args.allow_write = true;
     fx.connect(&args).await.unwrap();
     let text = fx.ui.text();
     assert!(
         text.contains("connect would ask for the client ID and secret"),
         "{text}"
     );
-    assert!(text.contains("would get access `write`"), "{text}");
+    assert!(
+        text.contains("would be created: read-only, with toolsets on demand"),
+        "{text}"
+    );
     assert!(text.contains("[mcp_servers.appgallery]"), "{text}");
     assert!(text.contains("Dry run: nothing was changed"), "{text}");
     assert!(fx.ui.questions.is_empty());
@@ -679,6 +635,7 @@ async fn dry_run_changes_nothing() {
     let text = fx.ui.text();
     assert!(text.contains("The stored credentials work"), "{text}");
     assert!(text.contains("--force"), "{text}");
+    assert!(text.contains("would keep its access"), "{text}");
     assert_eq!(fx.settings(DEFAULT_PROFILE), settings);
 }
 
@@ -691,8 +648,6 @@ async fn claude_flow_registers_only_the_serve_command() {
     let mut args = args(ClientKind::ClaudeCode);
     args.profile.profile = "work".into();
     args.scope = Scope::Local;
-    args.allow_write = true;
-    args.toolsets = vec!["reviews".into()];
     fx.connect(&args).await.unwrap();
 
     assert_eq!(
@@ -705,16 +660,7 @@ async fn claude_flow_registers_only_the_serve_command() {
                     name: "agc-work".into(),
                     profile: "work".into(),
                     command: TEST_EXE.into(),
-                    args: [
-                        "serve",
-                        "--profile",
-                        "work",
-                        "--toolsets",
-                        "reviews",
-                        "--dynamic-toolsets"
-                    ]
-                    .map(String::from)
-                    .to_vec(),
+                    args: ["serve", "--profile", "work"].map(String::from).to_vec(),
                 }
             )
         ]
@@ -743,10 +689,7 @@ async fn claude_custom_name_and_existing_entries() {
             ..Default::default()
         },
         exists(),
-        get_output(
-            TEST_EXE,
-            &["serve", "--profile", "default", "--dynamic-toolsets"],
-        ),
+        get_output(TEST_EXE, &["serve", "--profile", "default"]),
     ]
     .into();
     let mut args = self::args(ClientKind::ClaudeCode);
@@ -794,17 +737,8 @@ async fn claude_missing_cli_fails_before_questions() {
     assert!(fx.ui.questions.is_empty());
 }
 
-#[test]
-fn relative_allow_path_becomes_absolute() {
-    let paths = normalize_allow_paths(&[PathBuf::from(".")]).unwrap();
-    assert_eq!(paths.len(), 1);
-    assert!(paths[0].is_absolute(), "{paths:?}");
-}
-
 #[tokio::test]
 async fn invalid_input_fails_before_questions() {
-    let probe = Fixture::new().await;
-    let missing_dir = probe.dir.path().join("missing");
     let mut cases = Vec::new();
     let mut codex_project = args(ClientKind::Codex);
     codex_project.scope = Scope::Project;
@@ -812,12 +746,6 @@ async fn invalid_input_fails_before_questions() {
     let mut codex_local = args(ClientKind::Codex);
     codex_local.scope = Scope::Local;
     cases.push((codex_local, "--scope user"));
-    let mut toolset = args(ClientKind::Codex);
-    toolset.toolsets = vec!["Bad Set".into()];
-    cases.push((toolset, "invalid toolset"));
-    let mut unknown = args(ClientKind::Codex);
-    unknown.toolsets = vec!["nope".into()];
-    cases.push((unknown, "unknown toolset `nope`; available: apps"));
     let mut profile = args(ClientKind::Codex);
     profile.profile.profile = "--evil".into();
     cases.push((profile, "invalid profile name"));
@@ -834,9 +762,6 @@ async fn invalid_input_fails_before_questions() {
         "profile name `production-eu1` is too long for the default server name: \
          `agc-production-eu1` is longer than 17 characters",
     ));
-    let mut allow_path = args(ClientKind::Codex);
-    allow_path.allow_paths = vec![missing_dir];
-    cases.push((allow_path, "is not an existing directory"));
     let mut app = args(ClientKind::Codex);
     app.default_apps = vec!["com.example.app".into()];
     cases.push((app, "invalid app ID"));
@@ -958,7 +883,7 @@ async fn user_sign_in_profile_is_connected_with_its_stored_sign_in() {
     let config = fx.codex_config().unwrap();
     assert_eq!(
         codex_entry(&config, "appgallery").1,
-        ["serve", "--profile", "default", "--dynamic-toolsets"]
+        ["serve", "--profile", "default"]
     );
     let settings = fx.settings(DEFAULT_PROFILE);
     assert_eq!(settings.kind, ProfileKind::Oauth);

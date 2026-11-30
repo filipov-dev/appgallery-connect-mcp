@@ -5,7 +5,7 @@
 //! не включён или уровень доступа выше), исключённых операций (получение токена, шаги
 //! загрузки; вызываемые из них — через `api_request`) и составных инструментов. Каждый
 //! результат говорит, можно ли вызвать его здесь, а если нет — почему и что его включает:
-//! флаг уровня доступа, набор (`--toolsets`; текст причины даёт
+//! права профиля, набор (текст причины даёт
 //! [`ToolRegistry::unavailable_reason`]) или вызов через `api_request`. У исключённых
 //! операций — `note` (почему исключена) и `alternative` (что вызвать вместо).
 //!
@@ -87,8 +87,8 @@ pub fn api_search_tool(http: bool) -> Tool {
         "an access token with a higher level or other toolsets from the server operator, or a \
          call with `api_request`"
     } else {
-        "write or destructive access for the server's profile (`appgallery-connect-mcp \
-         ui`), the --toolsets option, or a call with `api_request`"
+        "write or destructive access or other toolsets for the server's profile \
+         (`appgallery-connect-mcp ui`), or a call with `api_request`"
     };
     let description = format!(
         "Search all AppGallery Connect API operations by words in English or Russian (tool \
@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn explains_what_enables_a_result() {
         let registry = registry(AccessLevel::Read, Some(&["apps", "reviews"]));
-        // Уровень доступа выше сервера: флаг, без `api_request`.
+        // Уровень доступа выше сервера: права профиля, без `api_request`.
         let result = run(&registry, json!({"query": "reply review"}));
         let found = entry(&result, "reply_review");
         assert_eq!(found["toolset"], "reviews");
@@ -786,12 +786,12 @@ mod tests {
             .unwrap();
         assert!(status.contains("write access"), "{status}");
 
-        // Набор не включён: `--toolsets` или сразу `api_request`.
+        // Набор не включён: настройки профиля или сразу `api_request`.
         let result = run(&registry, json!({"query": "list packages"}));
         let status = entry(&result, "list_packages")["status"].as_str().unwrap();
         assert!(
             status.contains("toolset `releases`")
-                && status.contains("--toolsets")
+                && status.contains("`appgallery-connect-mcp ui`")
                 && status.contains("`api_request` (GET /api/publish/v2/package-list)"),
             "{status}"
         );
@@ -801,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn http_mode_asks_for_an_access_token_instead_of_flags() {
+    fn http_mode_asks_for_an_access_token_instead_of_the_profile() {
         use appgallery_connect_api::spec::{ExclusionReason, HttpMethod};
 
         let registry = ToolRegistry::new(&ServerOptions {
@@ -820,7 +820,7 @@ mod tests {
             status.contains("access token with the destructive level"),
             "{status}"
         );
-        assert!(!status.contains("--allow-"), "{status}");
+        assert!(!status.contains("appgallery-connect-mcp ui"), "{status}");
 
         // Операция без инструмента, которую можно вызвать только через `api_request`.
         let above = ExcludedOperationDef {
@@ -841,11 +841,14 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(status.contains("server operator"), "{status}");
-        assert!(!status.contains("--allow-"), "{status}");
+        assert!(!status.contains("appgallery-connect-mcp ui"), "{status}");
 
         let description = api_search_tool(true).description.unwrap();
         assert!(description.contains("access token"), "{description}");
-        assert!(!description.contains("--allow-"), "{description}");
+        assert!(
+            !description.contains("appgallery-connect-mcp ui"),
+            "{description}"
+        );
         assert!(
             api_search_tool(false)
                 .description

@@ -2,9 +2,10 @@
 //!
 //! Сценарий: учётные данные API-клиента (сохранённые рабочие используются как есть; иначе —
 //! флаги или вопросы в терминале с пошаговой подсказкой, пробное получение токена, запись в
-//! системное хранилище, как у `auth login`) → настройки в `profiles.toml` (права — только
-//! если заданы флаги доступа; на macOS повышение прав одобряется Touch ID или паролем) →
-//! запись сервера в конфигурацию клиента после подтверждения, без флагов доступа.
+//! системное хранилище, как у `auth login`) → профиль в `profiles.toml` (новый — только
+//! чтение и наборы по запросу; настройки сервера существующего не меняются) → запись сервера
+//! в конфигурацию клиента после подтверждения. Права и остальные настройки сервера меняет
+//! только `appgallery-connect-mcp ui`, поэтому одобрения `connect` не просит.
 //!
 //! Проверка доступа — только получение access token. Лёгкого GET без обязательного `appId`
 //! или имени пакета, который справочник разрешает API-клиенту, в таблице операций нет
@@ -21,24 +22,21 @@
 //!
 //! Секрет не проходит через агента и не попадает ни в аргументы, ни в окружение, ни в
 //! конфигурацию клиента: клиент получает только команду
-//! `appgallery-connect-mcp serve --profile <профиль> ...`.
+//! `appgallery-connect-mcp serve --profile <профиль>`.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use appgallery_connect_api::spec::{find_toolset, toolsets};
 use appgallery_connect_api::{
     ApiClientCredentials, ClientId, CredentialStore, KeyringStore, Region, StoreError,
 };
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalStore, Presence};
-use mcp_kit::{AccessLevel, ProfileAccess};
 
 use super::ProfileArg;
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
-    ClientKind, EXE_STEM, MAX_SERVER_NAME_LEN, PROFILE_SERVER_PREFIX, RegisterOptions,
-    Registration, Scope, ServeFlags, ServerSpec, codex, default_server_name,
+    ClientKind, MAX_SERVER_NAME_LEN, PROFILE_SERVER_PREFIX, RegisterOptions, Registration, Scope,
+    ServerSpec, codex, default_server_name,
 };
 use crate::login::{
     Discarded, SecretSource, WHERE_TO_FIND, default_apps, default_packages, discard,
@@ -60,31 +58,27 @@ API) and asks for the client ID and the key; the key is typed hidden, or read fr
 --secret-file or --secret-stdin, never from a command-line argument or the environment. The \
 credentials are checked by getting an access token in the region of the profile and are \
 stored only in the keychain. If the profile already has working credentials (for example, \
-after `auth login`), they are reused: re-running connect only changes the settings and the \
-client registration. Pass --client-id, --secret-file or --secret-stdin to replace them.
+after `auth login`), they are reused: re-running connect only updates the region, the default \
+apps and packages you pass, and the client registration. Pass --client-id, --secret-file or \
+--secret-stdin to replace them.
 
-The client config gets only the command `appgallery-connect-mcp serve --profile <profile> ...` \
-without access flags; never the client ID, the key or tokens. The access (the level and the \
-extra directories for local files) is a setting of the profile: --allow-write, \
---allow-destructive and --allow-path change it (without them the profile keeps its access, \
-read-only for a new profile), and `appgallery-connect-mcp ui` changes it later. On macOS, \
-raising the access asks for Touch ID or the macOS password; access that is not approved does \
-not take effect. Re-running connect also rewrites a registration of an older version that had \
-access flags.
-
-By default the server is registered with --dynamic-toolsets: the agent starts with the search, \
-request and toolset tools and enables the toolsets it needs, which keeps the tool list of the \
-client short. --no-dynamic-toolsets lists every enabled tool at start instead. Either way the \
-access of the profile limits what the enabled toolsets register.
+The client config gets only the command `appgallery-connect-mcp serve --profile <profile>`; \
+never the client ID, the key, tokens or settings. The settings are in the profile: the access, \
+the extra directories, toolsets, custom tools and limits are changed only with \
+`appgallery-connect-mcp ui`. A new profile is read-only, and the agent enables the toolsets it \
+needs on demand. connect does not change these settings of an existing profile.
 
 One profile is one API client of one AppGallery Connect account. The server name in the client \
 is appgallery for the default profile and agc-<profile> for others; it may not be longer than \
 17 characters, so that tool names mcp__<server>__<tool> stay within the 64-character limit of \
 clients.
 
-Re-running connect with the same settings changes nothing. An entry with the same name that \
-runs another server or another profile is replaced only after an explicit answer or with \
---force. --dry-run shows what would change and changes nothing.
+If the client already runs this command, re-running connect changes nothing there. An entry of \
+the same profile with other arguments (for example, flags of earlier versions) is replaced; in \
+Codex only its `command` and `args` change, and the rest is kept. Claude Code replaces the \
+whole entry, so its environment variables are lost. An entry with the same name that runs \
+another server or another profile is replaced only after an explicit answer or with --force. \
+--dry-run shows what would change and changes nothing.
 
 A profile that signs in as a HUAWEI ID user (`auth login --oauth`) is connected with its stored \
 sign-in: connect checks it (unless --no-verify) and never signs in itself; run `auth login \
@@ -132,28 +126,6 @@ pub struct ConnectArgs {
     /// packages saved in the profile.
     #[arg(long = "default-package", value_name = "NAME", value_delimiter = ',')]
     pub default_packages: Vec<String>,
-    /// Set the access of the profile to write: tools that create or modify data in
-    /// AppGallery Connect.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Set the access of the profile to destructive: also tools with irreversible or
-    /// user-visible effects: deletions, submitting for review, releases, prices and
-    /// availability (implies --allow-write).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable (passed to `serve --toolsets`). Default: the
-    /// default set of `serve`.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Register the server without --dynamic-toolsets: all enabled tools are listed at
-    /// start instead of being loaded by the agent on demand.
-    #[arg(long)]
-    pub no_dynamic_toolsets: bool,
-    /// Set the extra directories of the profile: the server may read files from and write
-    /// files to them, besides the working and temporary directories (saved as absolute
-    /// paths; repeat for several directories). Replaces the directories of the profile.
-    #[arg(long = "allow-path", value_name = "DIR")]
-    pub allow_paths: Vec<PathBuf>,
     /// Do not ask for confirmation before changing the client config.
     ///
     /// An entry with the same name that runs another server or another profile is never
@@ -233,10 +205,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         (None, false) => SecretSource::Prompt,
     };
     let repo = ProfileRepo::open_default()?;
-    let approvals = approval::platform_store(EXE_STEM);
-    let presence = approval::platform_presence();
     let mut env = ConnectEnv {
-        approval: approvals.as_deref().zip(presence.as_deref()),
         store: &KeyringStore,
         repo: &repo,
         verifier: verifier.as_ref(),
@@ -251,8 +220,6 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
 /// Зависимости `connect`; в тестах подменяются хранилищем в памяти, временными каталогами,
 /// `wiremock` и записью вызовов `claude`.
 pub struct ConnectEnv<'a> {
-    /// Одобрение прав (macOS); `None` — платформа без одобрения.
-    pub approval: Option<(&'a dyn ApprovalStore, &'a dyn Presence)>,
     pub store: &'a dyn CredentialStore,
     pub repo: &'a ProfileRepo,
     /// Проверка учётных данных; `None` — `--no-verify`.
@@ -261,49 +228,6 @@ pub struct ConnectEnv<'a> {
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
     pub codex_home: PathBuf,
-}
-
-/// Наборы инструментов из флага: без пустых и повторов, только известные.
-fn normalize_toolsets(values: &[String]) -> anyhow::Result<Vec<String>> {
-    let mut result: Vec<String> = Vec::new();
-    for value in values {
-        let slug = value.trim();
-        if slug.is_empty() || result.iter().any(|known| known == slug) {
-            continue;
-        }
-        let valid_chars = slug
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
-        if !valid_chars {
-            bail!("invalid toolset `{slug}`: use lowercase letters, digits, `_` and `-`");
-        }
-        if find_toolset(slug).is_none() {
-            let known: Vec<&str> = toolsets().iter().map(|toolset| toolset.slug).collect();
-            bail!("unknown toolset `{slug}`; available: {}", known.join(", "));
-        }
-        result.push(slug.to_owned());
-    }
-    Ok(result)
-}
-
-/// Каталоги `--allow-path`: абсолютные (сервер запускается из другого каталога),
-/// существующие, без повторов. Канонизирует их сохранение прав ([`approval::save_access_with`]).
-fn normalize_allow_paths(values: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
-    let mut result: Vec<PathBuf> = Vec::new();
-    for value in values {
-        let absolute = std::path::absolute(value)
-            .with_context(|| format!("cannot resolve --allow-path `{}`", value.display()))?;
-        if !absolute.is_dir() {
-            bail!(
-                "--allow-path `{}` is not an existing directory",
-                absolute.display()
-            );
-        }
-        if !result.contains(&absolute) {
-            result.push(absolute);
-        }
-    }
-    Ok(result)
 }
 
 /// Имя сервера: `--name` или имя по умолчанию для профиля. Слишком длинное имя по умолчанию
@@ -323,55 +247,6 @@ fn server_name(args: &ConnectArgs, profile: &str) -> anyhow::Result<String> {
         );
     }
     Ok(name)
-}
-
-/// Права профиля после `connect`: уровень из флагов (иначе прежний) и каталоги из
-/// `--allow-path` (иначе прежние). `None` — флагов доступа нет, права не меняются.
-fn requested_access(
-    level: Option<AccessLevel>,
-    allow_path: &[PathBuf],
-    current: &ProfileAccess,
-) -> Option<ProfileAccess> {
-    if level.is_none() && allow_path.is_empty() {
-        return None;
-    }
-    Some(ProfileAccess::new(
-        level.unwrap_or(current.level),
-        if allow_path.is_empty() {
-            current.allow_path.clone()
-        } else {
-            allow_path.to_vec()
-        },
-    ))
-}
-
-/// Меняет права профиля. На macOS повышение сначала одобряется владельцем; отказ не
-/// останавливает `connect`: профиль сохраняет прежние права, учётные данные и регистрация
-/// сохраняются.
-fn change_access(
-    ui: &mut dyn Ui,
-    approval: Option<(&dyn ApprovalStore, &dyn Presence)>,
-    profile: &str,
-    settings: &mut ProfileSettings,
-    access: &ProfileAccess,
-) {
-    let before = settings.access();
-    let what = format!("{EXE_STEM} profile \"{profile}\"");
-    match approval::save_access_with(approval, profile, &what, access, |access| {
-        settings.set_access(access);
-        Ok(())
-    }) {
-        Ok(saved) if saved.prompted => ui.say(&format!(
-            "Access `{}` approved on this Mac.",
-            saved.access.summary()
-        )),
-        Ok(_) => {}
-        Err(err) => ui.say(&format!(
-            "The access was not changed: {err}. The profile keeps `{}` access; change it later \
-             with `appgallery-connect-mcp ui` (profile `{profile}`).",
-            before.summary()
-        )),
-    }
 }
 
 pub async fn connect(
@@ -398,18 +273,13 @@ pub async fn connect(
     }
 
     // Всё, что можно проверить без вопросов, — до первого вопроса пользователю.
-    let flags = ServeFlags {
-        toolsets: normalize_toolsets(&args.toolsets)?,
-        dynamic_toolsets: !args.no_dynamic_toolsets,
-    };
-    let requested_level = AccessLevel::requested_by_flags(args.allow_write, args.allow_destructive);
-    let allow_paths = normalize_allow_paths(&args.allow_paths)?;
     let name = server_name(args, profile)?;
-    let spec = ServerSpec::new(&name, &env.exe, profile, &flags)?;
+    let spec = ServerSpec::new(&name, &env.exe, profile)?;
     let apps = default_apps(&args.default_apps)?;
     let packages = default_packages(&args.default_packages)?;
     let saved = env.repo.get(profile)?;
-    let mut settings = saved.clone().unwrap_or_default();
+    let new_profile = saved.is_none();
+    let mut settings = saved.unwrap_or_else(ProfileSettings::new_profile);
     let user_sign_in = settings.kind == ProfileKind::Oauth;
     if user_sign_in {
         if args.new_credentials_requested() {
@@ -448,7 +318,7 @@ pub async fn connect(
 
     let region = settings.region;
     let mut region_line = format!("Region: {}.", describe_region(region));
-    if args.region.is_none() && saved.is_none() {
+    if args.region.is_none() && new_profile {
         region_line.push_str(" Pass --region de, sg or ru for an account on another site.");
     }
     env.ui.say(&region_line);
@@ -461,26 +331,13 @@ pub async fn connect(
         if !user_sign_in {
             dry_run_credentials(env, args, profile, region, source).await?;
         }
-        let current = settings.access();
-        let access = match requested_access(requested_level, &allow_paths, &current) {
-            Some(access) => format!(
-                "would get access `{}`{}",
-                access.summary(),
-                if env.approval.is_some() && !access.is_read_only() {
-                    " (raising it asks for Touch ID or the macOS password)"
-                } else {
-                    ""
-                }
-            ),
-            None => format!("keeps access `{}`", current.summary()),
-        };
         env.ui.say(&format!(
-            "Profile `{profile}` in {} {access}, toolsets: {}.",
+            "Profile `{profile}` in {} {}.",
             env.repo.path().display(),
-            if flags.toolsets.is_empty() {
-                "the default set".to_owned()
+            if new_profile {
+                "would be created: read-only, with toolsets on demand"
             } else {
-                flags.toolsets.join(", ")
+                "would keep its access, toolsets and other server settings"
             }
         ));
     } else {
@@ -492,11 +349,6 @@ pub async fn connect(
             profile_credentials(env, args, profile, region, source).await?
         };
         settings.client = Some(client.name().to_owned());
-        if let Some(access) = requested_access(requested_level, &allow_paths, &settings.access()) {
-            change_access(env.ui, env.approval, profile, &mut settings, &access);
-        }
-        settings.toolsets = flags.toolsets.clone();
-        settings.dynamic_toolsets = flags.dynamic_toolsets;
         save(env, profile, settings, new_credentials.as_ref())?;
     }
 
@@ -524,6 +376,10 @@ pub async fn connect(
         )),
         Registration::UpToDate | Registration::DryRun => {}
     }
+    env.ui.say(&format!(
+        "The access (read-only for a new profile), directories, toolsets and the other settings \
+         of profile `{profile}` are changed with `appgallery-connect-mcp ui`."
+    ));
     if args.dry_run {
         env.ui.say(
             "Dry run: nothing was changed (keychain, profiles and client config). Re-run \

@@ -252,7 +252,7 @@ pub fn load_credentials(
                  --profile <name>`) or a project-level API client (--project-id)"
             );
         }
-        let profile = load_profile_with(repo, store, profile)?;
+        let profile = load_profile_with(repo.settings(profile)?, store, profile)?;
         let ProfileAuth::ApiClient(credentials) = profile.auth else {
             bail!("profile `{}` has no API client credentials", profile.name);
         };

@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
+use mcp_kit::registrations::serve_args;
 
 use crate::profiles::DEFAULT_PROFILE;
 
@@ -127,18 +128,8 @@ pub fn validate_server_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Флаги `serve`, которые получает клиент. Ни ключа и токенов, ни флагов доступа среди них
-/// нет: права — настройка профиля, флаги `serve` их только сужают.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ServeFlags {
-    /// Наборы инструментов (`--toolsets a,b`); пустой список — набор по умолчанию `serve`.
-    pub toolsets: Vec<String>,
-    /// Наборы загружаются по требованию агента (`--dynamic-toolsets`).
-    pub dynamic_toolsets: bool,
-}
-
-/// Команда запуска сервера, которую получает MCP-клиент. Ключа в ней нет: `serve` берёт его
-/// из системного хранилища по профилю.
+/// Команда запуска сервера, которую получает MCP-клиент: `serve --profile <имя>`. Учётных
+/// данных и настроек в ней нет: `serve` берёт их из системного хранилища и из профиля.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSpec {
     /// Имя сервера в конфигурации клиента.
@@ -152,7 +143,7 @@ pub struct ServerSpec {
 impl ServerSpec {
     /// `exe` — абсолютный путь к бинарнику. Путь не канонизируется: при установке через
     /// Homebrew symlink в `bin/` переживает обновление версии, а путь в `Cellar` — нет.
-    pub fn new(name: &str, exe: &Path, profile: &str, flags: &ServeFlags) -> anyhow::Result<Self> {
+    pub fn new(name: &str, exe: &Path, profile: &str) -> anyhow::Result<Self> {
         validate_server_name(name)?;
         if !exe.is_absolute() {
             bail!("executable path `{}` is not absolute", exe.display());
@@ -161,25 +152,11 @@ impl ServerSpec {
             .to_str()
             .with_context(|| format!("executable path `{}` is not valid UTF-8", exe.display()))?
             .to_owned();
-
-        let mut args = vec![
-            "serve".to_owned(),
-            "--profile".to_owned(),
-            profile.to_owned(),
-        ];
-        // Флагов доступа нет: права (уровень и каталоги) — настройка профиля.
-        if !flags.toolsets.is_empty() {
-            args.push("--toolsets".to_owned());
-            args.push(flags.toolsets.join(","));
-        }
-        if flags.dynamic_toolsets {
-            args.push("--dynamic-toolsets".to_owned());
-        }
         Ok(Self {
             name: name.to_owned(),
             profile: profile.to_owned(),
             command,
-            args,
+            args: serve_args(profile),
         })
     }
 
@@ -347,38 +324,20 @@ mod tests {
     #[test]
     fn server_spec_args() {
         let exe = PathBuf::from(TEST_EXE);
-        let spec = ServerSpec::new("agc-x", &exe, "x", &ServeFlags::default()).unwrap();
+        let spec = ServerSpec::new("agc-x", &exe, "x").unwrap();
         assert_eq!(spec.name, "agc-x");
         assert_eq!(spec.profile, "x");
         assert_eq!(spec.command, TEST_EXE);
         assert_eq!(spec.args, ["serve", "--profile", "x"]);
-
-        let flags = ServeFlags {
-            toolsets: vec!["apps".into(), "releases".into()],
-            dynamic_toolsets: true,
-        };
-        let spec = ServerSpec::new("agc-ci", &exe, "ci", &flags).unwrap();
-        // Права профиля в регистрацию не попадают.
-        assert_eq!(
-            spec.args,
-            [
-                "serve",
-                "--profile",
-                "ci",
-                "--toolsets",
-                "apps,releases",
-                "--dynamic-toolsets"
-            ]
-        );
+        assert!(spec.display().ends_with("serve --profile x"));
     }
 
     #[test]
     fn server_spec_requires_absolute_path_and_valid_name() {
-        let flags = ServeFlags::default();
-        assert!(ServerSpec::new("agc", Path::new("appgallery-connect-mcp"), "x", &flags).is_err());
+        assert!(ServerSpec::new("agc", Path::new("appgallery-connect-mcp"), "x").is_err());
         let exe = PathBuf::from(TEST_EXE);
         for bad in ["", "-x", "a b", "a.b", "a/b", "консоль", &"x".repeat(18)] {
-            assert!(ServerSpec::new(bad, &exe, "x", &flags).is_err(), "{bad}");
+            assert!(ServerSpec::new(bad, &exe, "x").is_err(), "{bad}");
         }
         for good in ["appgallery", "agc_2", "agc-work", &"x".repeat(17)] {
             validate_server_name(good).unwrap();

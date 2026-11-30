@@ -1,14 +1,25 @@
-//! `serve --http`: MCP-сервер через Streamable HTTP (`POST /mcp`) с учётными данными на
-//! стороне сервера.
+//! `serve --http-config`: MCP-сервер через Streamable HTTP (`POST /mcp`) с учётными данными
+//! на стороне сервера.
 //!
-//! В отличие от stdio, сервер работает не на машине агента и обслуживает нескольких
-//! клиентов. Учётные данные API-клиента AppGallery Connect остаются на сервере (системное
-//! хранилище по профилю или файл секрета `--secret-file`, [`super::secret_file`]) и по сети
-//! не ходят: клиенты присылают только свой токен доступа к MCP в
-//! `Authorization: Bearer <токен>` ([`super::access_tokens`]). Своих учётных данных Huawei
-//! клиент не присылает. У каждого токена свой уровень доступа и наборы инструментов: для
-//! каждого сочетания при запуске собирается свой [`AppGalleryServer`], общий у них клиент
-//! API (и его access token Huawei).
+//! Все настройки — в одном файле TOML: общие поля разбирает [`HttpConfig`], остальные —
+//! [`HttpService`]. Настройки stdio из профиля (права, наборы, пределы, файлы инструментов,
+//! логи) и `tools.toml` пользователя в HTTP-режиме не действуют.
+//!
+//! Сервер работает не на машине агента и обслуживает нескольких клиентов. Учётные данные
+//! API-клиента AppGallery Connect остаются на сервере (системное хранилище по профилю или
+//! файл секрета `secret_file`, [`super::secret_file`]) и по сети не ходят: клиенты присылают
+//! только свой токен доступа к MCP в `Authorization: Bearer <токен>` ([`AccessTokens`]).
+//! Своих учётных данных Huawei клиент не присылает. У каждого токена свой уровень доступа и
+//! наборы инструментов: для каждого сочетания при запуске собирается свой
+//! [`AppGalleryServer`], общий у них клиент API (и его access token Huawei).
+//!
+//! Файл настроек может изменить и агент. Поэтому с учётными данными профиля любого типа
+//! права из файла ограничены правами профиля, на macOS — одобренными
+//! ([`HttpConfig::limit_to_profile`]): это первый шаг, до чтения учётных данных (и
+//! API-клиентов проектов, и секретов приложений профиля) и до построения чего-либо по
+//! файлу. С `secret_file` (контейнер, профиля может не быть) права задаёт только файл:
+//! секрет у оператора и так есть. Записи проектов и приложений из хранилища тогда не
+//! читаются.
 //!
 //! Обработчик `/mcp` проверяет запрос до MCP в таком порядке: `Host` и `Origin` (403, защита
 //! от DNS rebinding), токен доступа (401 с `WWW-Authenticate`). Затем убирает
@@ -24,29 +35,21 @@
 //!
 //! Профиль со входом пользователя (`auth login --oauth` на хосте сервера) работает и здесь:
 //! refresh token берётся из хранилища хоста, новый refresh token туда же и сохраняется,
-//! запросы идут от имени пользователя в команде профиля. `--secret-file` всегда задаёт
+//! запросы идут от имени пользователя в команде профиля. `secret_file` всегда задаёт
 //! API-клиент.
 //!
-//! Права сервера (потолок для токенов) с учётными данными из хранилища — те же, что у stdio:
-//! права профиля, на macOS урезанные до одобренных, суженные флагами (флаг сверх профиля —
-//! ошибка запуска). Иначе агент, которому права профиля не дают записи, поднял бы себе
-//! HTTP-сервер с `--allow-write`. С `--secret-file` (контейнер, профиля может не быть) права
-//! задают одни флаги, как раньше: секрет в файле у оператора и так есть.
-//!
 //! Локальных файлов клиента у HTTP-сервера нет: файловые аргументы — только каталоги
-//! сервера (`allow_path` профиля после сужения `--allow-path`, с `--secret-file` — из
-//! `--allow-path`; `ServerOptions::http`), без них инструменты, которым файл обязателен, не
-//! регистрируются.
+//! сервера из `allow_path` (`ServerOptions::http`), без них инструменты, которым файл
+//! обязателен, не регистрируются.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use appgallery_connect_api::{AccessLevel, ApiClient, ClientConfig, CredentialStore};
-use appgallery_connect_mcp_core::{
-    AppGalleryServer, ServerOptions, Services, access_from_flags, access_name, normalize_toolsets,
-};
+use appgallery_connect_api::{AccessLevel, ApiClient, ClientConfig, CredentialStore, KeyringStore};
+use appgallery_connect_mcp_core::{AppGalleryServer, ServerOptions, Services, access_name};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -54,17 +57,19 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTI
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
+use mcp_kit::approval::{self, ApprovalStore};
+use mcp_kit::http::{AccessTokens, HttpClient, HttpConfig, HttpSpec, MAX_TOKEN_LEN, MIN_TOKEN_LEN};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use mcp_kit::approval::ApprovalStore;
-
-use super::access_tokens::{AccessTokens, MAX_TOKEN_LEN, MIN_TOKEN_LEN};
-use super::{ServeArgs, api_level, resolve_access, secret_file};
-use crate::cli::{jq_worker, tools};
+use super::{api_level, init_logging, secret_file, server_options, toolsets};
 use crate::clients::EXE_STEM;
-use crate::profiles::{ProfileKind, ProfileRepo, load_profile_with, save_rotated_sign_in};
+use crate::profiles::{
+    DEFAULT_PROFILE, ProfileKind, ProfileRepo, load_profile_with, parse_region,
+    save_rotated_sign_in, validate_profile_name,
+};
 
 /// Адрес по умолчанию: только локальные подключения. Порт отличается от соседних
 /// MCP-серверов (8765-8768), чтобы их HTTP-режимы работали на одной машине.
@@ -78,6 +83,31 @@ pub const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
 /// Лимит тела запроса MCP по умолчанию: 1 MiB. Аргументы инструментов — JSON без файлов.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const CHALLENGE: &str = "Bearer realm=\"appgallery-connect-mcp\"";
+
+/// Что есть в HTTP-режиме этого сервера.
+const HTTP_SPEC: HttpSpec = HttpSpec {
+    tokens: true,
+    token_options: &[],
+    files: true,
+};
+
+/// Поля файла настроек, кроме общих: откуда сервер берёт учётные данные.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpService {
+    /// Профиль (по умолчанию `default`). Вместе с `secret_file` — только его регион,
+    /// приложения и пакеты, если он есть.
+    profile: Option<String>,
+    /// Секрет API-клиента из файла вместо учётных данных профиля.
+    secret_file: Option<PathBuf>,
+    /// Идентификатор клиента, если в `secret_file` только секрет.
+    client_id: Option<String>,
+    /// Сайт AppGallery Connect (`cn`, `de`, `sg`, `ru`); по умолчанию — регион профиля.
+    region: Option<String>,
+}
+
+/// Файл настроек HTTP-режима.
+pub type HttpFile = HttpConfig<HttpService>;
 
 /// Настройки HTTP-транспорта.
 #[derive(Debug, Clone)]
@@ -95,127 +125,128 @@ pub struct HttpSetup {
     pub listen: SocketAddr,
     pub http: HttpOptions,
     pub tokens: AccessTokens,
+    /// Настройки серверов токенов, в порядке токенов.
+    variants: Vec<Variant>,
     /// Шаблон серверов токенов: уровень доступа сервера, наборы по умолчанию, файлы.
     pub options: ServerOptions,
     /// Клиент API с учётными данными сервера; токен выпускается при первом запросе.
     pub config: ClientConfig,
-    /// Предупреждение для stderr: права профиля урезаны до одобренных (macOS).
+    /// Предупреждение для stderr: права файла урезаны до одобренных прав профиля.
     pub warning: Option<String>,
 }
 
 impl HttpSetup {
-    /// Собирает настройки из флагов. `repo` — каталог профилей: без него (`--secret-file` в
-    /// контейнере без каталога конфигурации) настройки профиля пустые. `approvals` —
-    /// одобренные права (macOS) для учётных данных из хранилища.
+    /// Собирает настройки из файла. `repo` — каталог профилей; с `secret_file` его может не
+    /// быть (контейнер). `approvals` — одобренные права (`None` на платформах без
+    /// одобрения).
     pub fn load(
-        args: &ServeArgs,
+        mut file: HttpFile,
         store: &dyn CredentialStore,
         repo: Option<&ProfileRepo>,
         approvals: Option<&dyn ApprovalStore>,
     ) -> anyhow::Result<Self> {
-        args.validate()?;
-        let tokens_path = args.access_tokens.as_deref().ok_or_else(|| {
-            anyhow!(
-                "--http needs --access-tokens <file>: a TOML file with the SHA-256 of every \
-                 access token of MCP clients (see `appgallery-connect-mcp serve --help`)"
-            )
-        })?;
-        let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-
-        let profile = args.profile();
+        let HttpService {
+            profile,
+            secret_file,
+            client_id,
+            region,
+        } = std::mem::take(&mut file.service);
+        let profile = profile.unwrap_or_else(|| DEFAULT_PROFILE.to_owned());
+        validate_profile_name(&profile)?;
+        if client_id.is_some() && secret_file.is_none() {
+            bail!(
+                "`client_id` is used only with `secret_file`: without it the API client comes \
+                 from profile `{profile}`"
+            );
+        }
+        let region = region
+            .as_deref()
+            .map(parse_region)
+            .transpose()
+            .map_err(|err| anyhow!("`region`: {err}"))?;
         let found = match repo {
-            Some(repo) => repo.get(profile)?,
+            Some(repo) => repo.get(&profile)?,
             None => None,
         };
-        let has_profile = found.is_some();
+        let saved_region = found.as_ref().map(|settings| settings.region);
         let settings = found.unwrap_or_default();
-        // Потолок прав: с учётными данными из хранилища — права профиля, суженные флагами;
-        // с `--secret-file` — флаги. Без каталога профилей сервер не запустится и так (ниже —
-        // подсказка про `--secret-file`), права профиля там не проверяются.
-        let (max_access, allowed_paths, warning) = if args.secret_file.is_some() || repo.is_none() {
-            (
-                access_from_flags(args.allow_write, args.allow_destructive),
-                args.allow_path.clone(),
-                None,
-            )
-        } else {
-            let resolved = resolve_access(args, &settings, approvals)?;
-            (
-                api_level(resolved.access.level),
-                resolved.access.allow_path.clone(),
-                resolved.verified.warning(EXE_STEM, profile),
-            )
-        };
-        let tokens = AccessTokens::load(tokens_path, max_access)?;
+        let (apps, packages) = (settings.apps.clone(), settings.packages.clone());
+
+        let mut warning = None;
         // Учётные данные сервера: файл секрета или профиль из хранилища хоста.
-        let mut config = match args.secret_file.as_deref() {
+        let mut config = match secret_file {
             Some(path) => {
+                let credentials = secret_file::load(&path, client_id.as_deref())?;
                 // Без профиля регион молча не подставляется: кабинет на другом сайте сервер
                 // не видит, и ошибка проявилась бы только на первом вызове API.
-                let credentials = secret_file::load(path, args.client_id.as_deref())?;
-                let region = match args.region {
-                    Some(region) => region,
-                    None if has_profile => settings.region,
-                    None => bail!(
-                        "--secret-file without a saved profile needs --region cn|de|sg|ru: the \
-                         AppGallery Connect site of the API client (profile `{profile}` is not \
-                         in the profiles file)"
-                    ),
-                };
+                let region = region.or(saved_region).ok_or_else(|| {
+                    anyhow!(
+                        "`secret_file` without a saved profile needs `region` (cn, de, sg or \
+                         ru): the AppGallery Connect site of the API client (profile \
+                         `{profile}` is not in the profiles file)"
+                    )
+                })?;
+                if settings.kind == ProfileKind::Oauth {
+                    tracing::warn!(
+                        profile,
+                        "secret_file задаёт API-клиент: вход пользователя профиля не используется"
+                    );
+                }
                 ClientConfig::new(region, Some(credentials))
             }
             None => {
-                let repo = repo.ok_or_else(|| {
-                    anyhow!(
-                        "cannot read the profiles: pass the API client secret with \
-                         --secret-file <path>"
-                    )
-                })?;
-                load_profile_with(repo, store, profile)
+                if repo.is_none() {
+                    bail!(
+                        "cannot read the profiles: set `secret_file` in the file to the API \
+                         client secret"
+                    );
+                }
+                // Учётные данные профиля — только с его правами. Ниже этого места права и
+                // токены файла уже ограничены, до него по ним ничего не строится.
+                warning = file.limit_to_profile(
+                    approvals,
+                    EXE_STEM,
+                    &profile,
+                    &settings.config().access,
+                )?;
+                let saved_region = settings.region;
+                let mut config = load_profile_with(settings, store, &profile)
                     .with_context(|| format!("cannot load profile `{profile}`"))?
-                    .client_config()
+                    .client_config();
+                let region = region.unwrap_or(saved_region);
+                // Регион входа пользователя — сайт его команды: другой хост команду не найдёт.
+                if config.oauth.is_some() && region != saved_region {
+                    bail!(
+                        "profile `{profile}` signs in as a HUAWEI ID user in a team on the site \
+                         {}; `region = \"{}\"` does not match it. Remove `region`, or sign in \
+                         again with `appgallery-connect-mcp auth login --oauth --profile \
+                         {profile}` to choose another team",
+                        saved_region.slug(),
+                        region.slug()
+                    );
+                }
+                config.region = region;
+                config
             }
         };
-        if let Some(region) = args.region {
-            // Регион входа пользователя — сайт его команды: другой хост команду не найдёт.
-            if config.oauth.is_some() && region != settings.region {
-                bail!(
-                    "profile `{profile}` signs in as a HUAWEI ID user in a team on the site {}; \
-                     --region {} does not match it. Drop --region, or sign in again with \
-                     `appgallery-connect-mcp auth login --oauth --profile {profile}` to choose \
-                     another team",
-                    settings.region.slug(),
-                    region.slug()
-                );
-            }
-            config.region = region;
-        }
-        if settings.kind == ProfileKind::Oauth && args.secret_file.is_some() {
-            tracing::warn!(
-                profile,
-                "--secret-file задаёт API-клиент: вход пользователя профиля не используется"
-            );
-        }
-        config.timeout = Duration::from_secs(args.timeout);
-        config.max_response_bytes = args.max_response_bytes;
+        config.timeout = Duration::from_secs(file.config.limits.timeout_secs());
+        config.max_response_bytes = file.config.limits.response_bytes();
 
         let options = ServerOptions {
-            max_access,
-            toolsets: (!toolsets.is_empty()).then_some(toolsets),
-            // Без сессий включённые наборы негде хранить (флаг с --http отклоняет clap).
-            dynamic_toolsets: false,
-            profile: Some(profile.to_owned()),
-            apps: settings.apps.clone(),
-            packages: settings.packages.clone(),
-            // Только явные файлы: каталог конфигурации пользователя к HTTP-серверу не
-            // относится.
-            custom_tools: tools::load(None, &args.tools_file)?,
-            jq: jq_worker::current_runner(),
-            allowed_paths,
+            profile: Some(profile),
+            apps,
+            packages,
             http: true,
-            ..ServerOptions::default()
+            // Каталог конфигурации пользователя к HTTP-серверу не относится: только файлы
+            // инструментов из `tools_file`.
+            ..server_options(&file.config, None)?
         };
-        let listen = match args.listen {
+        let variants = file
+            .tokens
+            .clients()
+            .map(|client| Variant::new(client, &options))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let listen = match file.listen {
             Some(listen) => listen,
             None => DEFAULT_LISTEN
                 .parse()
@@ -224,11 +255,12 @@ impl HttpSetup {
         Ok(Self {
             listen,
             http: HttpOptions {
-                allowed_hosts: allowed_hosts(listen, &args.allowed_host),
-                allowed_origins: args.allowed_origin.clone(),
-                max_request_bytes: args.max_request_bytes.unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
+                allowed_hosts: allowed_hosts(listen, &file.allowed_hosts),
+                allowed_origins: file.allowed_origins,
+                max_request_bytes: file.max_request_bytes.unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
             },
-            tokens,
+            tokens: file.tokens,
+            variants,
             options,
             config,
             warning,
@@ -236,21 +268,14 @@ impl HttpSetup {
     }
 
     /// Серверы токенов: по одному на сочетание уровня доступа и наборов, с общим клиентом
-    /// API. Ошибка — например, недоступный каталог `--allow-path`.
+    /// API. Ошибка — например, недоступный каталог из `allow_path`.
     pub fn clients(self) -> anyhow::Result<Clients> {
         let api = ApiClient::new(self.config)
             .map_err(|err| anyhow!("cannot create the AppGallery Connect API client: {err}"))?;
-        let mut built: Vec<(Variant, AppGalleryServer)> = Vec::new();
+        let mut built: Vec<(&Variant, AppGalleryServer)> = Vec::new();
         let mut servers = Vec::new();
-        for client in self.tokens.clients() {
-            let variant = Variant {
-                access: client.access,
-                toolsets: client
-                    .toolsets
-                    .clone()
-                    .or_else(|| self.options.toolsets.clone()),
-            };
-            if let Some((_, server)) = built.iter().find(|(known, _)| known == &variant) {
+        for (client, variant) in self.tokens.clients().zip(&self.variants) {
+            if let Some((_, server)) = built.iter().find(|(known, _)| *known == variant) {
                 servers.push(server.clone());
                 continue;
             }
@@ -280,13 +305,31 @@ struct Variant {
     toolsets: Option<Vec<String>>,
 }
 
+impl Variant {
+    /// Настройки токена; без своих наборов — наборы сервера. Неизвестный набор — ошибка.
+    fn new(client: &HttpClient, base: &ServerOptions) -> anyhow::Result<Self> {
+        let toolsets = match &client.toolsets {
+            None => base.toolsets.clone(),
+            Some(names) => Some(
+                toolsets(names)
+                    .and_then(|names| names.ok_or_else(|| anyhow!("`toolsets` has no names")))
+                    .with_context(|| format!("token `{}`", client.name))?,
+            ),
+        };
+        Ok(Self {
+            access: api_level(client.access),
+            toolsets,
+        })
+    }
+}
+
 /// Токены доступа и серверы клиентов (индекс сервера — номер токена).
 pub struct Clients {
     tokens: AccessTokens,
     servers: Vec<AppGalleryServer>,
 }
 
-/// Разрешённые `Host`: loopback-имена, конкретный адрес из `--listen` и `--allowed-host`.
+/// Разрешённые `Host`: loopback-имена, конкретный адрес из `listen` и `allowed_hosts` файла.
 pub fn allowed_hosts(listen: SocketAddr, extra: &[String]) -> Vec<String> {
     let mut hosts: Vec<String> = LOOPBACK_HOSTS.iter().map(|h| (*h).to_owned()).collect();
     let ip = listen.ip();
@@ -335,30 +378,25 @@ pub fn router(clients: Clients, options: &HttpOptions, cancel: CancellationToken
         .route(MCP_PATH, any(mcp).with_state(app))
 }
 
-/// Запуск из `serve --http`: настройки, серверы токенов, ожидание SIGINT/SIGTERM.
-pub async fn run_from_args(args: &ServeArgs) -> anyhow::Result<()> {
-    // Каталог профилей нужен для учётных данных из системного хранилища и настроек
-    // профиля; с `--secret-file` в контейнере его может не быть.
-    let repo = match ProfileRepo::open_default() {
-        Ok(repo) => Some(repo),
-        Err(err) if args.secret_file.is_some() => {
-            tracing::debug!(error = %err, "каталог профилей недоступен, настройки профиля пустые");
-            None
-        }
-        Err(err) => return Err(err),
-    };
-    let approvals = mcp_kit::approval::platform_store(EXE_STEM);
-    let mut setup = HttpSetup::load(
-        args,
-        &appgallery_connect_api::KeyringStore,
-        repo.as_ref(),
-        approvals.as_deref(),
-    )?;
+/// Запуск из `serve --http-config`: настройки, серверы токенов, ожидание SIGINT/SIGTERM.
+pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
+    let file = HttpFile::load(path, &HTTP_SPEC)?;
+    let start = || format!("cannot start with the HTTP config {}", path.display());
+    init_logging(file.config.limits.log_level.as_deref()).with_context(start)?;
+    // Каталог профилей нужен для учётных данных профиля; в контейнере его может не быть.
+    let repo = ProfileRepo::open_default()
+        .inspect_err(|err| tracing::debug!(error = %err, "каталог профилей недоступен"))
+        .ok();
+    let approvals = approval::platform_store(EXE_STEM);
+    let mut setup = HttpSetup::load(file, &KeyringStore, repo.as_ref(), approvals.as_deref())
+        .with_context(start)?;
     if let Some(warning) = &setup.warning {
         eprintln!("appgallery-connect-mcp: {warning}");
     }
     // Вход пользователя: новый refresh token — в хранилище хоста сервера (оператора).
-    save_rotated_sign_in(&mut setup.config, args.profile());
+    if let Some(profile) = &setup.options.profile {
+        save_rotated_sign_in(&mut setup.config, profile);
+    }
     tracing::info!(
         tokens = ?setup.tokens,
         access = access_name(setup.options.max_access),
@@ -368,7 +406,7 @@ pub async fn run_from_args(args: &ServeArgs) -> anyhow::Result<()> {
     );
     let listen = setup.listen;
     let http = setup.http.clone();
-    let clients = setup.clients()?;
+    let clients = setup.clients().with_context(start)?;
     run(clients, listen, http).await
 }
 
@@ -641,14 +679,14 @@ fn reject(rejection: Rejection) -> Response {
         Rejection::HostNotAllowed => (
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Host header is not allowed: start the server with --allowed-host <name> for this \
-             name",
+            "Host header is not allowed: the server operator can add this name to \
+             `allowed_hosts` in the HTTP config file",
         ),
         Rejection::OriginNotAllowed => (
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Origin header is not allowed: start the server with --allowed-origin <origin> for \
-             this browser client",
+            "Origin header is not allowed: the server operator can add it to \
+             `allowed_origins` in the HTTP config file for this browser client",
         ),
         Rejection::TokenMissing => (
             StatusCode::UNAUTHORIZED,

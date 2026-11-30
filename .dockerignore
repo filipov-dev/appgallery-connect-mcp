@@ -32,4 +32,4 @@ agconnect-services*.json
 client_secret*.json
 credentials*.json
 secrets
-tokens.toml
+http.toml

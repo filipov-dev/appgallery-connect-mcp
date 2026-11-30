@@ -162,7 +162,8 @@ async fn login_lists_teams_asks_for_one_and_saves_the_sign_in() {
     assert_eq!(statuses.last().map(String::as_str), Some("HTTP/1.1 200 OK"));
 
     // Профиль загружается для `serve`: клиент API с командой, без API-клиента.
-    let profile = load_profile_with(&fx.repo, &fx.store, "guest").unwrap();
+    let profile =
+        load_profile_with(fx.repo.settings("guest").unwrap(), &fx.store, "guest").unwrap();
     let config = profile.client_config();
     assert!(config.credentials.is_none());
     assert_eq!(
@@ -323,6 +324,7 @@ async fn status_logout_forget_and_switching_back() {
     status(
         &fx.store,
         &fx.repo,
+        None,
         Some(&fx.verifier()),
         &mut ui,
         &StatusArgs {
@@ -362,6 +364,7 @@ async fn status_logout_forget_and_switching_back() {
     let err = logout(
         &fx.store,
         &fx.repo,
+        None,
         &Verifier::with_base_url(&failing.uri()),
         &mut ScriptedUi::default(),
         "guest",
@@ -370,7 +373,7 @@ async fn status_logout_forget_and_switching_back() {
     .await
     .unwrap_err()
     .to_string();
-    assert!(err.contains("Nothing was removed"), "{err}");
+    assert!(err.contains("the profile were kept"), "{err}");
     assert!(fx.store.get_oauth("guest").is_ok());
     assert!(fx.repo.get("guest").unwrap().is_some());
 
@@ -385,9 +388,17 @@ async fn status_logout_forget_and_switching_back() {
         .mount(&fx.server)
         .await;
     let mut ui = ScriptedUi::default();
-    logout(&fx.store, &fx.repo, &fx.verifier(), &mut ui, "guest", true)
-        .await
-        .unwrap();
+    logout(
+        &fx.store,
+        &fx.repo,
+        None,
+        &fx.verifier(),
+        &mut ui,
+        "guest",
+        true,
+    )
+    .await
+    .unwrap();
     assert!(ui.text().contains("revoked at HUAWEI ID"), "{}", ui.text());
     assert!(fx.store.get_oauth("guest").is_err());
     assert!(fx.repo.get("guest").unwrap().is_none());
@@ -432,9 +443,17 @@ async fn status_logout_forget_and_switching_back() {
         .await
         .unwrap();
     let mut ui = ScriptedUi::default();
-    logout(&fx.store, &fx.repo, &fx.verifier(), &mut ui, "other", false)
-        .await
-        .unwrap();
+    logout(
+        &fx.store,
+        &fx.repo,
+        None,
+        &fx.verifier(),
+        &mut ui,
+        "other",
+        false,
+    )
+    .await
+    .unwrap();
     assert!(ui.text().contains("was not revoked"), "{}", ui.text());
     assert!(fx.store.get_oauth("other").is_err());
 }

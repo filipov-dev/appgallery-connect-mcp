@@ -267,7 +267,7 @@ async fn toolset_is_off_by_default_and_tools_follow_access_levels() {
         description.contains("Project-level API client"),
         "{description}"
     );
-    // Недоступный на уровне чтения инструмент объясняет, какой флаг нужен.
+    // Недоступный на уровне чтения инструмент объясняет, какие права нужны.
     let f = fixture_with(AccessLevel::Read, set, true, false).await;
     let text = failure(&f.call("update_remote_config", json!({})).await);
     assert!(text.contains("destructive access"), "{text}");
