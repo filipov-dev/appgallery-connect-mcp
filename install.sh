@@ -23,6 +23,10 @@ BIN_NAME="appgallery-connect-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.4.0 appgallery-connect-mcp-v0.4.0-macos-universal.tar.gz 53d43c75b5c4a436c960a7d5fec5fef3b1d8a3fc7961e2c2eb967554b85b6886 https://github.com/filipov-dev/appgallery-connect-mcp/releases/download/v0.4.0/appgallery-connect-mcp-v0.4.0-macos-universal.tar.gz
+v0.4.0 appgallery-connect-mcp-v0.4.0-linux-x86_64.tar.gz 19e195f3af957752a2eb8ed3751f5b3b7f56f16a6c0c73923ac79e1d0639e18b https://github.com/filipov-dev/appgallery-connect-mcp/releases/download/v0.4.0/appgallery-connect-mcp-v0.4.0-linux-x86_64.tar.gz
+v0.4.0 appgallery-connect-mcp-v0.4.0-linux-aarch64.tar.gz 7550e04a39f8b3f07c301b5eccd5815316710871b9d39e5de0d7b02fd0c523c4 https://github.com/filipov-dev/appgallery-connect-mcp/releases/download/v0.4.0/appgallery-connect-mcp-v0.4.0-linux-aarch64.tar.gz
+v0.4.0 SHA256SUMS - https://github.com/filipov-dev/appgallery-connect-mcp/releases/download/v0.4.0/SHA256SUMS
 v0.3.3 appgallery-connect-mcp-v0.3.3-macos-universal.tar.gz 83732fb12144ff1fb2140c5b9e5f81fac4111a10708d9ed263184b92368d4b9a https://github.com/filipov-dev/appgallery-connect-mcp/releases/download/v0.3.3/appgallery-connect-mcp-v0.3.3-macos-universal.tar.gz
 v0.3.3 appgallery-connect-mcp-v0.3.3-linux-x86_64.tar.gz ab23a279eb0355296aecdfed3ab26abf7ddc739e105690f046a4af464e62fa17 https://github.com/filipov-dev/appgallery-connect-mcp/releases/download/v0.3.3/appgallery-connect-mcp-v0.3.3-linux-x86_64.tar.gz
 v0.3.3 appgallery-connect-mcp-v0.3.3-linux-aarch64.tar.gz a6c8d0dcf46ade12f99ae5ae45c6c87060a22ac724830675e8fb5bcbc3ae7dab https://github.com/filipov-dev/appgallery-connect-mcp/releases/download/v0.3.3/appgallery-connect-mcp-v0.3.3-linux-aarch64.tar.gz
