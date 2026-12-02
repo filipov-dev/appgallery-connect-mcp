@@ -7,9 +7,9 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
-use mcp_kit::registrations::serve_args;
+use mcp_kit::registrations::{ServerIdentity, serve_args};
 
-use crate::profiles::DEFAULT_PROFILE;
+use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV};
 
 /// Абсолютный путь к бинарнику для тестов. В Windows путь без буквы диска не абсолютный,
 /// поэтому `/usr/local/bin/...` там не годится.
@@ -32,6 +32,13 @@ pub const PROFILE_SERVER_PREFIX: &str = "agc-";
 /// Имя исполняемого файла `appgallery-connect-mcp` без расширения: по нему узнаём свои записи в
 /// конфигурации клиентов.
 pub const EXE_STEM: &str = "appgallery-connect-mcp";
+
+/// Как `connect` и `ui` узнают свои записи в конфигурации клиентов.
+pub const IDENTITY: ServerIdentity<'static> = ServerIdentity {
+    exe_stem: EXE_STEM,
+    default_profile: DEFAULT_PROFILE,
+    profile_env: PROFILE_ENV,
+};
 
 /// Предел длины полного имени инструмента у клиентов (`mcp__<сервер>__<инструмент>`):
 /// имя инструмента в API модели — не длиннее 64 символов.
@@ -105,8 +112,7 @@ pub fn default_server_name(profile: &str) -> String {
 
 /// Проверяет имя сервера в конфигурации клиента. Оно становится ключом TOML Codex и
 /// аргументом `claude mcp add`, поэтому допускаются только `[A-Za-z0-9_-]`, без `-` в
-/// начале. Длина — не больше [`MAX_SERVER_NAME_LEN`]: иначе полные имена самых длинных
-/// инструментов (`mcp__<сервер>__<инструмент>`) не уложатся в предел клиентов.
+/// начале.
 pub fn validate_server_name(name: &str) -> anyhow::Result<()> {
     let valid_chars = name
         .chars()
@@ -117,6 +123,15 @@ pub fn validate_server_name(name: &str) -> anyhow::Result<()> {
              starting with `-`; choose one with --name"
         );
     }
+    Ok(())
+}
+
+/// Проверяет имя, которое выбирают в `connect`: кроме [`validate_server_name`], длина — не
+/// больше [`MAX_SERVER_NAME_LEN`], иначе полные имена самых длинных инструментов
+/// (`mcp__<сервер>__<инструмент>`) не уложатся в предел клиентов. У готовой записи, которую
+/// исправляет `ui`, имя не меняется, и её длина не проверяется.
+pub fn validate_new_server_name(name: &str) -> anyhow::Result<()> {
+    validate_server_name(name)?;
     if name.len() > MAX_SERVER_NAME_LEN {
         bail!(
             "server name `{name}` is longer than {MAX_SERVER_NAME_LEN} characters: clients name \
@@ -141,8 +156,9 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
-    /// `exe` — абсолютный путь к бинарнику. Путь не канонизируется: при установке через
-    /// Homebrew symlink в `bin/` переживает обновление версии, а путь в `Cellar` — нет.
+    /// `exe` — абсолютный путь к бинарнику, который переживает обновление
+    /// ([`mcp_kit::exe::registration_path`]). Здесь он не меняется. Длину имени проверяет
+    /// только `connect` ([`validate_new_server_name`]).
     pub fn new(name: &str, exe: &Path, profile: &str) -> anyhow::Result<Self> {
         validate_server_name(name)?;
         if !exe.is_absolute() {
@@ -336,11 +352,16 @@ mod tests {
     fn server_spec_requires_absolute_path_and_valid_name() {
         assert!(ServerSpec::new("agc", Path::new("appgallery-connect-mcp"), "x").is_err());
         let exe = PathBuf::from(TEST_EXE);
-        for bad in ["", "-x", "a b", "a.b", "a/b", "консоль", &"x".repeat(18)] {
+        for bad in ["", "-x", "a b", "a.b", "a/b", "консоль"] {
             assert!(ServerSpec::new(bad, &exe, "x").is_err(), "{bad}");
+            assert!(validate_new_server_name(bad).is_err(), "{bad}");
         }
+        // Длина ограничена только для имени, которое выбирают в `connect`.
+        let long = "x".repeat(MAX_SERVER_NAME_LEN + 1);
+        ServerSpec::new(&long, &exe, "x").unwrap();
+        assert!(validate_new_server_name(&long).is_err());
         for good in ["appgallery", "agc_2", "agc-work", &"x".repeat(17)] {
-            validate_server_name(good).unwrap();
+            validate_new_server_name(good).unwrap();
         }
     }
 
@@ -350,14 +371,14 @@ mod tests {
         assert_eq!(default_server_name(DEFAULT_PROFILE), "appgallery");
         assert_eq!(default_server_name("work"), "agc-work");
         assert_eq!(default_server_name("a.b"), "agc-a-b");
-        validate_server_name(&default_server_name("a.b")).unwrap();
+        validate_new_server_name(&default_server_name("a.b")).unwrap();
         // `agc-` + 13 символов профиля — ещё в пределе, 14 — уже нет.
         assert_eq!(
             default_server_name("abcdefghijklm").len(),
             MAX_SERVER_NAME_LEN
         );
-        validate_server_name(&default_server_name("abcdefghijklm")).unwrap();
-        let err = validate_server_name(&default_server_name("abcdefghijklmn")).unwrap_err();
+        validate_new_server_name(&default_server_name("abcdefghijklm")).unwrap();
+        let err = validate_new_server_name(&default_server_name("abcdefghijklmn")).unwrap_err();
         let err = err.to_string();
         assert!(err.contains("longer than 17"), "{err}");
         assert!(err.contains("--name"), "{err}");

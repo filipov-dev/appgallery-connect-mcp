@@ -10,6 +10,8 @@
 | `crates/appgallery-connect-mcp-core` | MCP-инструменты поверх клиента API: реестр и уровни доступа, `api_search`, `api_request`, фильтр `jq`, пользовательские инструменты, динамические наборы, вырезание секретов, `FilePolicy`, составные инструменты (`src/composite/`). Не зависит от транспорта. |
 | `crates/appgallery-connect-mcp` | Бинарник `appgallery-connect-mcp`: CLI (`auth`, `connect`, `key exec`, `serve`, `call`, `ui`, `toolsets`, `tools`, скрытый `jq-worker`), профили, регистрация в клиентах, транспорты stdio и HTTP (`serve --http-config`: файл настроек, токены доступа, файл секрета). |
 
+Общий с другими серверами код (права и их одобрение, `call`, `ui`, файл HTTP-режима, поиск записей в клиентах) — в крейте `mcp-kit`. Это git-зависимость из публичного репозитория по тегу, тег указан в `crates/appgallery-connect-mcp/Cargo.toml`. Для первой сборки и после смены тега нужна сеть.
+
 ## Сборка и проверки
 
 Нужен Rust 1.88 или новее; `rust-toolchain.toml` выбирает стабильный канал с `rustfmt` и `clippy`.

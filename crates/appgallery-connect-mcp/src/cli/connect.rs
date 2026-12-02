@@ -20,6 +20,9 @@
 //! token и команда в списке команд), иначе — ошибка с подсказкой `auth login --oauth`.
 //! Скрытый флаг `--oauth` отклоняется с той же подсказкой.
 //!
+//! Запись Claude Code, которая при замене потеряла бы переменные окружения, — ошибка до
+//! любых вопросов и изменений ([`claude::is_up_to_date`]).
+//!
 //! Секрет не проходит через агента и не попадает ни в аргументы, ни в окружение, ни в
 //! конфигурацию клиента: клиент получает только команду
 //! `appgallery-connect-mcp serve --profile <профиль>`.
@@ -31,12 +34,14 @@ use appgallery_connect_api::{
     ApiClientCredentials, ClientId, CredentialStore, KeyringStore, Region, StoreError,
 };
 use clap::Args;
+use mcp_kit::exe::registration_path;
+use mcp_kit::registrations::ConfigPaths;
 
 use super::ProfileArg;
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
     ClientKind, MAX_SERVER_NAME_LEN, PROFILE_SERVER_PREFIX, RegisterOptions, Registration, Scope,
-    ServerSpec, codex, default_server_name,
+    ServerSpec, codex, default_server_name, validate_new_server_name,
 };
 use crate::login::{
     Discarded, SecretSource, WHERE_TO_FIND, default_apps, default_packages, discard,
@@ -75,10 +80,12 @@ clients.
 
 If the client already runs this command, re-running connect changes nothing there. An entry of \
 the same profile with other arguments (for example, flags of earlier versions) is replaced; in \
-Codex only its `command` and `args` change, and the rest is kept. Claude Code replaces the \
-whole entry, so its environment variables are lost. An entry with the same name that runs \
-another server or another profile is replaced only after an explicit answer or with --force. \
---dry-run shows what would change and changes nothing.
+Codex only its `command` and `args` change, and the rest is kept. A Claude Code entry can only \
+be removed and added again, and connect does not read the values of its environment \
+variables: if the new entry would lose them, connect fails and changes nothing, even with \
+--yes, --force or --dry-run, and shows the command to put into the entry by hand. An entry \
+with the same name that runs another server or another profile is replaced only after an \
+explicit answer or with --force. --dry-run shows what would change and changes nothing.
 
 A profile that signs in as a HUAWEI ID user (`auth login --oauth`) is connected with its stored \
 sign-in: connect checks it (unless --no-verify) and never signs in itself; run `auth login \
@@ -184,8 +191,7 @@ impl ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let exe =
-        std::env::current_exe().context("cannot determine the path of appgallery-connect-mcp")?;
+    let exe = registration_path().context("cannot determine the path of appgallery-connect-mcp")?;
     let codex_home = match args.client {
         ClientKind::Codex => codex::default_codex_home()?,
         ClientKind::ClaudeCode => PathBuf::new(),
@@ -213,6 +219,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         ui,
         exe,
         codex_home,
+        client_configs: ConfigPaths::discover(std::env::current_dir().ok().as_deref()),
     };
     connect(&mut env, &args, source).await
 }
@@ -228,6 +235,8 @@ pub struct ConnectEnv<'a> {
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
     pub codex_home: PathBuf,
+    /// Где искать записи Claude Code; `.mcp.json` — в текущем каталоге.
+    pub client_configs: ConfigPaths,
 }
 
 /// Имя сервера: `--name` или имя по умолчанию для профиля. Слишком длинное имя по умолчанию
@@ -274,6 +283,7 @@ pub async fn connect(
 
     // Всё, что можно проверить без вопросов, — до первого вопроса пользователю.
     let name = server_name(args, profile)?;
+    validate_new_server_name(&name)?;
     let spec = ServerSpec::new(&name, &env.exe, profile)?;
     let apps = default_apps(&args.default_apps)?;
     let packages = default_packages(&args.default_packages)?;
@@ -311,10 +321,19 @@ pub async fn connect(
     if !packages.is_empty() {
         settings.packages = packages;
     }
-    match client {
-        ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
-        ClientKind::Codex => codex::ensure_scope(args.scope)?,
-    }
+    let claude_up_to_date = match client {
+        ClientKind::ClaudeCode => {
+            let up_to_date = claude::is_up_to_date(&env.client_configs, args.scope, &spec)?;
+            if !up_to_date {
+                claude::ensure_available(env.runner)?;
+            }
+            up_to_date
+        }
+        ClientKind::Codex => {
+            codex::ensure_scope(args.scope)?;
+            false
+        }
+    };
 
     let region = settings.region;
     let mut region_line = format!("Region: {}.", describe_region(region));
@@ -354,6 +373,13 @@ pub async fn connect(
 
     let options = args.register_options();
     let outcome = match client {
+        ClientKind::ClaudeCode if claude_up_to_date => {
+            env.ui.say(&format!(
+                "Claude Code already has MCP server `{name}` with this command; nothing to \
+                 change."
+            ));
+            Registration::UpToDate
+        }
         ClientKind::ClaudeCode => claude::register(env.runner, env.ui, args.scope, &spec, options)?,
         ClientKind::Codex => codex::register(env.ui, &env.codex_home, &spec, options)?,
     };

@@ -73,7 +73,9 @@ brew update && brew upgrade filipov-dev/tap/appgallery-connect-mcp
 brew uninstall filipov-dev/tap/appgallery-connect-mcp
 ```
 
-На macOS `connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `appgallery-connect-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/appgallery-connect-mcp`, и после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `appgallery-connect-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v appgallery-connect-mcp`.
+На macOS и в Linux `connect` и `appgallery-connect-mcp ui` записывают в конфигурацию клиента ссылку Homebrew `…/bin/appgallery-connect-mcp`, а если её нет — `…/opt/appgallery-connect-mcp/bin/appgallery-connect-mcp`. Обе ссылки после `brew upgrade` ведут на новую версию, поэтому подключать сервер заново не нужно.
+
+Если в записи уже есть путь внутри `Cellar` с номером версии (так записывали прежние версии в Linux), после обновления он перестанет работать. Исправьте запись один раз: повторите `connect` или нажмите `f` на вкладке 3 (Clients) в `appgallery-connect-mcp ui`. `f` исправляет такую запись, даже если других ошибок в ней нет. Запись Claude Code с переменными окружения обе команды могут не изменить, чтобы не потерять переменные: тогда они покажут новую команду, и её нужно вписать вручную ([connect](cli.md#connect)).
 
 ## Готовый архив
 

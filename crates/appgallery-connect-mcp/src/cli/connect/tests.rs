@@ -8,11 +8,12 @@ use std::fs;
 use appgallery_connect_api::MemoryStore;
 use mcp_kit::settings::{Limits, ProfileConfig};
 use mcp_kit::{AccessLevel, ProfileAccess};
+use serde_json::json;
 use wiremock::MockServer;
 
 use super::*;
 use crate::clients::TEST_EXE;
-use crate::clients::claude::testing::{FakeRunner, exists, get_output};
+use crate::clients::claude::testing::{FakeRunner, config_paths, exists, get_output};
 use crate::profiles::DEFAULT_PROFILE;
 use crate::testing::{access_token, client_id, client_secret, credentials, token_server};
 use crate::ui::testing::ScriptedUi;
@@ -91,8 +92,20 @@ impl Fixture {
             ui: &mut self.ui,
             exe: PathBuf::from(TEST_EXE),
             codex_home: self.codex_home.clone(),
+            client_configs: config_paths(self.dir.path()),
         };
         connect(&mut env, args, source).await
+    }
+
+    /// Запись `appgallery` пользователя в Claude Code с командой `command` и переменной.
+    fn write_claude_entry(&self, command: &str) {
+        let config = json!({"mcpServers": {"appgallery": {
+            "command": command,
+            "args": ["serve", "--profile", "default"],
+            "env": {"HTTPS_PROXY": "s3cr3t"},
+        }}});
+        let path = config_paths(self.dir.path()).claude_json.unwrap();
+        fs::write(path, config.to_string()).unwrap();
     }
 
     fn codex_config(&self) -> Option<String> {
@@ -499,6 +512,7 @@ async fn silent_mode_asks_nothing_and_writes_the_config() {
             ui: &mut ui,
             exe: PathBuf::from(TEST_EXE),
             codex_home: fx.codex_home.clone(),
+            client_configs: config_paths(fx.dir.path()),
         };
         connect(&mut env, &silent, SecretSource::Prompt)
             .await
@@ -520,6 +534,7 @@ async fn silent_mode_asks_nothing_and_writes_the_config() {
         ui: &mut ui,
         exe: PathBuf::from(TEST_EXE),
         codex_home: fx.codex_home.clone(),
+        client_configs: config_paths(fx.dir.path()),
     };
     connect(&mut env, &silent, SecretSource::File(&path))
         .await
@@ -681,24 +696,9 @@ async fn claude_custom_name_and_existing_entries() {
     fx.connect(&args).await.unwrap();
     assert_eq!(fx.runner.calls[1][4], "huawei");
 
-    // Та же команда уже зарегистрирована — ничего не меняется.
-    let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
-    fx.runner.results = [
-        claude::CommandOutput {
-            success: true,
-            ..Default::default()
-        },
-        exists(),
-        get_output(TEST_EXE, &["serve", "--profile", "default"]),
-    ]
-    .into();
+    // Чужая запись с --yes не заменяется.
     let mut args = self::args(ClientKind::ClaudeCode);
     args.yes = true;
-    fx.connect(&args).await.unwrap();
-    assert_eq!(fx.runner.calls.len(), 3, "{:?}", fx.runner.calls);
-    assert!(fx.ui.text().contains("already runs"), "{}", fx.ui.text());
-
-    // Чужая запись с --yes не заменяется.
     let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
     fx.runner.results = [
         claude::CommandOutput {
@@ -719,6 +719,50 @@ async fn claude_custom_name_and_existing_entries() {
         "{:?}",
         fx.runner.calls
     );
+}
+
+#[tokio::test]
+async fn claude_rerun_with_the_same_command_is_up_to_date() {
+    let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
+    fx.write_claude_entry(TEST_EXE);
+    let mut args = args(ClientKind::ClaudeCode);
+    for dry_run in [true, false] {
+        args.dry_run = dry_run;
+        fx.ui = ScriptedUi::default();
+        fx.connect(&args).await.unwrap();
+        let text = fx.ui.text();
+        assert!(text.contains("nothing to change"), "{text}");
+        assert_eq!(text.contains("already runs"), !dry_run, "{text}");
+        assert!(fx.ui.questions.is_empty());
+    }
+    assert!(fx.runner.calls.is_empty(), "{:?}", fx.runner.calls);
+    assert_eq!(
+        fx.settings(DEFAULT_PROFILE).client.as_deref(),
+        Some("claude-code")
+    );
+}
+
+#[tokio::test]
+async fn claude_entry_with_variables_is_not_replaced() {
+    for (yes, force, dry_run) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let mut fx = Fixture::new().await.with_stored(DEFAULT_PROFILE, GOOD);
+        let settings = fx.settings(DEFAULT_PROFILE);
+        fx.write_claude_entry("/old/appgallery-connect-mcp");
+        let mut args = args(ClientKind::ClaudeCode);
+        (args.yes, args.force, args.dry_run) = (yes, force, dry_run);
+        let err = fx.connect(&args).await.unwrap_err().to_string();
+        assert!(err.contains("(HTTPS_PROXY)"), "{err}");
+        assert!(err.contains("serve --profile default`"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
+        assert!(fx.runner.calls.is_empty(), "{:?}", fx.runner.calls);
+        assert!(fx.ui.output.is_empty() && fx.ui.questions.is_empty());
+        assert_eq!(fx.settings(DEFAULT_PROFILE), settings);
+    }
 }
 
 #[tokio::test]

@@ -19,6 +19,7 @@ use appgallery_connect_mcp_core::available_toolsets;
 use clap::Args;
 use mcp_kit::approval::{self, ApprovalStore};
 use mcp_kit::call::Session;
+use mcp_kit::exe::registration_path;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
 use mcp_kit::removed;
 use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
@@ -29,11 +30,11 @@ use serde_json::{Value, json};
 use crate::cli::serve::{Preview, ServeSettings, Setup};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
-    EXE_STEM, RegisterOptions, Registration as Outcome, Scope, ServerSpec, codex,
+    EXE_STEM, IDENTITY, RegisterOptions, Registration as Outcome, Scope, ServerSpec, codex,
 };
 use crate::profiles::{
-    DEFAULT_PROFILE, PROFILE_ENV, ProfileKind, ProfileRepo, ProfileSettings, describe_region,
-    load_app_secrets, load_projects, save_rotated_sign_in,
+    PROFILE_ENV, ProfileKind, ProfileRepo, ProfileSettings, describe_region, load_app_secrets,
+    load_projects, save_rotated_sign_in,
 };
 use crate::ui::CaptureUi;
 
@@ -69,7 +70,7 @@ pub async fn run(_args: UiArgs) -> anyhow::Result<()> {
     let adapter = AgcAdapter {
         repo: ProfileRepo::open_default()?,
         store: &KeyringStore,
-        exe: std::env::current_exe()
+        exe: registration_path()
             .map_err(|err| anyhow!("cannot determine the path of appgallery-connect-mcp: {err}"))?,
         codex_home: codex::default_codex_home().ok(),
         base_url: None,
@@ -186,11 +187,7 @@ impl ServiceAdapter for AgcAdapter<'_> {
     }
 
     fn identity(&self) -> ServerIdentity<'_> {
-        ServerIdentity {
-            exe_stem: EXE_STEM,
-            default_profile: DEFAULT_PROFILE,
-            profile_env: PROFILE_ENV,
-        }
+        IDENTITY
     }
 
     fn load_profiles(&self) -> Result<Vec<ProfileView>, String> {
@@ -540,7 +537,12 @@ fn reregister(
                 force: false,
                 dry_run: false,
             };
-            claude::register(runner, &mut ui, scope, &spec, options)
+            // Запись уже такая: удалять и добавлять её заново незачем.
+            if registration.command == exe && registration.args == spec.args {
+                Ok(Outcome::UpToDate)
+            } else {
+                claude::register(runner, &mut ui, scope, &spec, options)
+            }
         }
         registrations::Client::Codex => {
             let home = codex_home.ok_or("cannot determine $CODEX_HOME")?;
@@ -572,8 +574,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::clients::TEST_EXE;
     use crate::clients::claude::testing::FakeRunner;
+    use crate::clients::{TEST_EXE, validate_new_server_name};
     use crate::testing::{TOKEN_PATH, access_token, client_id, client_secret, credentials};
 
     fn adapter<'a>(dir: &Path, store: &'a MemoryStore) -> AgcAdapter<'a> {
@@ -874,6 +876,57 @@ mod tests {
             )
         );
         assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn long_names_of_existing_entries_are_kept() {
+        let name = "agc-production-account";
+        assert!(validate_new_server_name(name).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |args: &str| {
+            format!("[mcp_servers.{name}]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", {args}]\n")
+        };
+        let config = codex::config_path(dir.path());
+        std::fs::write(&config, entry("\"--allow-write\"")).unwrap();
+        let mut runner = FakeRunner::default();
+        let exe = Path::new(TEST_EXE);
+        let mut reg = registration(registrations::Client::Codex, registrations::Scope::User);
+        reg.name = name.into();
+        reregister(&mut runner, &reg, exe, Some(dir.path()), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            entry("\"--profile\", \"work\"")
+        );
+        assert!(runner.calls.is_empty());
+
+        reg.client = registrations::Client::ClaudeCode;
+        reregister(&mut runner, &reg, exe, None, None).unwrap();
+        assert_eq!(runner.calls.len(), 1);
+        assert!(runner.calls[0].contains(&name.to_owned()));
+
+        // Остальные проверки имени действуют: оно уходит в аргументы `claude`.
+        reg.name = "--scope".into();
+        let err = reregister(&mut runner, &reg, exe, None, None).unwrap_err();
+        assert!(err.contains("invalid server name"), "{err}");
+        assert_eq!(runner.calls.len(), 1);
+    }
+
+    #[test]
+    fn same_claude_code_command_is_not_registered_again() {
+        let mut reg = registration(
+            registrations::Client::ClaudeCode,
+            registrations::Scope::User,
+        );
+        reg.args = reg.repaired_args();
+        let mut runner = FakeRunner::default();
+        let message = reregister(&mut runner, &reg, Path::new(TEST_EXE), None, None).unwrap();
+        assert!(message.contains("Claude Code now runs"), "{message}");
+        assert!(runner.calls.is_empty());
+
+        // Другой путь (например, внутри `Cellar`) — повод зарегистрировать заново.
+        reg.command = "/old/appgallery-connect-mcp".into();
+        reregister(&mut runner, &reg, Path::new(TEST_EXE), None, None).unwrap();
+        assert_eq!(runner.calls.len(), 1);
     }
 
     #[test]
