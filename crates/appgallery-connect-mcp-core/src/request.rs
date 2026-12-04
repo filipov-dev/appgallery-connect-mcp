@@ -248,7 +248,7 @@ pub fn prepare(
         None => Vec::new(),
     };
 
-    let route = route(method, path);
+    let route = route(method, path).map_err(ToolError::new)?;
     if !max_access.allows(route.access) {
         let what = match route.matched {
             Some(RouteMatch::Operation(op)) => format!(" (operation `{}`)", op.tool_name),
@@ -475,6 +475,48 @@ mod tests {
         prepare_with(value.clone(), access)
             .map(|p| format!("unexpected success: {p:?}"))
             .unwrap_or_else(|err| err.message().to_owned())
+    }
+
+    #[test]
+    fn path_normalization_does_not_bypass_checks() {
+        // Активация товаров — уровень удаления; запись пути, которую API приведёт к ней, не
+        // проходит по уровню записи.
+        for path in [
+            "/api/pms;/product-price-service/v1/manage/product/batchActive",
+            "/api/pms%3B/product-price-service/v1/manage/product/batchActive",
+            "/api/pms%20/product-price-service/v1/manage/product/batchActive",
+            "/api/pm%2573/product-price-service/v1/manage/product/batchActive",
+            "/api/pms/product-price-service/v1/manage/product/batchActive.json",
+        ] {
+            let result = prepare_with(
+                json!({"method": "PUT", "path": path, "body": {}}),
+                AccessLevel::Write,
+            );
+            assert!(result.is_err(), "{path}");
+        }
+        // Закрытые операции и раздел токена — при любом уровне.
+        for (method, path) in [
+            ("GET", "/api/publish/v2/upload-url;/for-obs"),
+            ("GET", "/api/publish/v2/upload-url%3B/for-obs"),
+            ("GET", "/api/publish/v2/upload-url%20/for-obs"),
+            ("GET", "/api/publish/v2/upload-url%2Ffor-obs"),
+            ("POST", "/api/oauth2;/v1/token"),
+            ("POST", "/api/oauth2%3B/v1/token"),
+            ("POST", "/api/oauth2%20/v1/token"),
+            ("POST", "/api/oauth2./v1/token"),
+        ] {
+            let result = prepare_with(
+                json!({"method": method, "path": path, "body": {}}),
+                AccessLevel::Destructive,
+            );
+            assert!(result.is_err(), "{method} {path}");
+        }
+        // Неизвестный путь с подозрительным сегментом.
+        let message = error(
+            json!({"method": "POST", "path": "/api/publish/v2/something-new%20", "body": {}}),
+            AccessLevel::Destructive,
+        );
+        assert!(message.contains("cannot be checked"), "{message}");
     }
 
     #[test]

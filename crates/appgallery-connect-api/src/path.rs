@@ -40,15 +40,18 @@ const MAX_DECODE_ROUNDS: usize = 3;
 ///
 /// Требования:
 /// - начинается с `/api/` (поэтому не может быть полным URL, схемой или хостом);
-/// - содержит только символы `pchar` из RFC 3986 и `/`: `?`, `#`, `\`, пробелы,
-///   управляющие и не-ASCII символы отклоняются (query передаётся отдельно);
+/// - содержит только символы `pchar` из RFC 3986 без `;` и `/`: `?`, `#`, `\`, `;`, пробелы,
+///   управляющие и не-ASCII символы отклоняются (query передаётся отдельно; `;` серверы на
+///   Java считают началом параметров сегмента и отрезают, поэтому путь с ним может попасть
+///   не на ту операцию, по которой проверен уровень доступа);
 /// - `%` всегда образует корректную тройку `%XX`;
 /// - нет пустых сегментов (`//`) кроме завершающего `/`;
 /// - ни один сегмент ни в исходном, ни в раскодированном виде не равен `.` или `..`,
 ///   а раскодированный сегмент не содержит `.`/`..` между `/` или `\` и управляющих
 ///   символов;
 /// - путь не ведёт в раздел получения токена ([`TOKEN_PATH_PREFIX`]), в том числе в
-///   другом регистре и в percent-кодированном виде.
+///   другом регистре, в percent-кодированном виде и в виде, к которому его может привести
+///   сервер API ([`normalized_segments`]: `/api/oauth2%20/…`, `/api/oauth2%3B/…`).
 pub fn validate_api_path(path: &str) -> Result<(), ApiError> {
     let invalid = |reason: &str| {
         Err(ApiError::InvalidPath(format!(
@@ -65,6 +68,12 @@ pub fn validate_api_path(path: &str) -> Result<(), ApiError> {
     }
     if path.starts_with("//") {
         return invalid("the path must not start with `//`");
+    }
+    if path.contains(';') {
+        return invalid(
+            "`;` is not allowed in the path: the API may cut a path segment at `;`, so the \
+             request could reach another operation",
+        );
     }
     if let Some(c) = path.chars().find(|c| !is_allowed_char(*c)) {
         return Err(ApiError::InvalidPath(format!(
@@ -97,11 +106,11 @@ pub fn validate_api_path(path: &str) -> Result<(), ApiError> {
             return invalid("`.` and `..` segments are not allowed, encoded or not");
         }
     }
-    // Раздел получения токена: сравниваем раскодированный второй сегмент без учёта
-    // регистра, чтобы `/api/OAuth2/…` и `/api/oauth%32/…` тоже не прошли.
-    let token_segment = TOKEN_PATH_PREFIX.rsplit('/').next().unwrap_or_default();
-    let second = fully_decoded(segments.get(1).copied().unwrap_or_default());
-    if second.eq_ignore_ascii_case(token_segment) {
+    // Раздел получения токена: сравниваем второй сегмент в том виде, к которому его может
+    // привести сервер API (раскодированный, без `;…`, пробелов, точек и суффикса в конце,
+    // без учёта регистра), чтобы `/api/OAuth2/…`, `/api/oauth%32/…` и `/api/oauth2%20/…`
+    // тоже не прошли.
+    if is_token_path(path) {
         return invalid(
             "the token endpoint cannot be called: the server obtains access tokens itself",
         );
@@ -174,7 +183,7 @@ where
     Ok(out)
 }
 
-/// `pchar` из RFC 3986 плюс разделитель `/`; `%` проверяется отдельно.
+/// `pchar` из RFC 3986 без `;` плюс разделитель `/`; `%` проверяется отдельно.
 fn is_allowed_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -191,7 +200,6 @@ fn is_allowed_char(c: char) -> bool {
                 | '*'
                 | '+'
                 | ','
-                | ';'
                 | '='
                 | ':'
                 | '@'
@@ -219,22 +227,63 @@ fn has_valid_percent_triplets(path: &str) -> bool {
     true
 }
 
-/// Сегмент после нескольких раундов percent-декодирования.
-fn fully_decoded(segment: &str) -> String {
-    let mut current = segment.to_string();
-    for _ in 0..=MAX_DECODE_ROUNDS {
-        if !current.contains('%') {
+/// Ведёт ли путь в раздел получения токена ([`TOKEN_PATH_PREFIX`]) после нормализации.
+fn is_token_path(path: &str) -> bool {
+    let token_segment = TOKEN_PATH_PREFIX.rsplit('/').next().unwrap_or_default();
+    let segments = normalized_segments(path);
+    segments.get(1).is_some_and(|second| {
+        let stem = second.split('.').next().unwrap_or_default();
+        second.eq_ignore_ascii_case(token_segment) || stem.eq_ignore_ascii_case(token_segment)
+    })
+}
+
+/// Сегмент пути и его percent-раскодированные варианты: исходный текст и результат каждого
+/// раунда декодирования, пока он меняется (не больше [`MAX_DECODE_ROUNDS`] раундов).
+pub fn decoded_variants(segment: &str) -> Vec<String> {
+    let mut variants = vec![segment.to_string()];
+    for _ in 0..MAX_DECODE_ROUNDS {
+        let Some(last) = variants.last() else { break };
+        if !last.contains('%') {
             break;
         }
-        let decoded = percent_decode_str(&current)
-            .decode_utf8_lossy()
-            .into_owned();
-        if decoded == current {
+        let decoded = percent_decode_str(last).decode_utf8_lossy().into_owned();
+        if decoded == *last {
             break;
         }
-        current = decoded;
+        variants.push(decoded);
     }
-    current
+    variants
+}
+
+/// Сегменты пути так, как их может увидеть маршрутизатор API после своей нормализации:
+/// сегменты полностью раскодированы, закодированные `/` и `\` делят путь заново, пустые
+/// сегменты выброшены, а каждый сегмент приведён [`normalize_segment`].
+///
+/// Нужна, чтобы уровень доступа и запреты путей нельзя было обойти записью пути, которую
+/// API приведёт к пути другой операции: `pms%3B`, `oauth2%20`, `upload-url%2Ffor-obs`.
+pub fn normalized_segments(path: &str) -> Vec<String> {
+    let path = path.trim_start_matches('/');
+    let mut joined = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            joined.push('/');
+        }
+        let variants = decoded_variants(segment);
+        joined.push_str(variants.last().map_or(segment, String::as_str));
+    }
+    joined
+        .split(['/', '\\'])
+        .map(normalize_segment)
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// Сегмент без параметров после `;`, пробельных символов и завершающих точек, в нижнем
+/// регистре: так его могут привести серверы на Java (параметры сегмента, `trim`, суффикс).
+pub fn normalize_segment(segment: &str) -> String {
+    let head = segment.split(';').next().unwrap_or_default();
+    let compact: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.trim_end_matches('.').to_lowercase()
 }
 
 /// Проверяет сегмент и его раскодированные варианты.
@@ -358,6 +407,20 @@ mod tests {
             "/api/oauth%32/v1/token",
             "/api/%6fauth2/v1/token",
             "/api/%256fauth2/v1/token",
+            // Сервер API может привести эти пути к разделу токена.
+            "/api/oauth2;/v1/token",
+            "/api/oauth2;x=1/v1/token",
+            "/api/oauth2%3B/v1/token",
+            "/api/oauth2%253Bx/v1/token",
+            "/api/oauth2%20/v1/token",
+            "/api/oauth2%09/v1/token",
+            "/api/oauth2./v1/token",
+            "/api/oauth2.json/v1/token",
+            "/api/%2Foauth2/v1/token",
+            "/api/x%2F..%2Foauth2/v1/token",
+            // `;` серверы на Java считают началом параметров сегмента.
+            "/api/pms;/product-price-service/v1/manage/product/batchActive",
+            "/api/publish/v2/upload-url;/for-obs",
         ] {
             assert!(
                 matches!(validate_api_path(path), Err(ApiError::InvalidPath(_))),
@@ -393,6 +456,38 @@ mod tests {
             render_path("/api/x/{id}", |n| p.get(n).cloned()).unwrap(),
             "/api/x/%D1%84%D0%B0%D0%B9%D0%BB"
         );
+    }
+
+    #[test]
+    fn render_encodes_semicolon() {
+        // `;` в значении кодируется и не ломает проверку пути.
+        let p = params(&[("id", "a;b")]);
+        assert_eq!(
+            render_path("/api/x/{id}/y", |n| p.get(n).cloned()).unwrap(),
+            "/api/x/a%3Bb/y"
+        );
+    }
+
+    #[test]
+    fn decodes_variants_and_normalizes_segments() {
+        assert_eq!(decoded_variants("pms"), ["pms"]);
+        assert_eq!(decoded_variants("pm%2573"), ["pm%2573", "pm%73", "pms"]);
+        assert_eq!(decoded_variants("a%252525").len(), 4);
+        for (path, expected) in [
+            ("/api/pms/x", vec!["api", "pms", "x"]),
+            ("/api/pms%3B/x", vec!["api", "pms", "x"]),
+            ("/api/pms%253Bx=1/x/", vec!["api", "pms", "x"]),
+            ("/api/pm%2573/x", vec!["api", "pms", "x"]),
+            ("/api/oauth2%20/v1", vec!["api", "oauth2", "v1"]),
+            ("/api/oa%09uth2./v1", vec!["api", "oauth2", "v1"]),
+            (
+                "/api/publish/v2/upload-url%2Ffor-obs",
+                vec!["api", "publish", "v2", "upload-url", "for-obs"],
+            ),
+            ("/api/x%255Cy", vec!["api", "x", "y"]),
+        ] {
+            assert_eq!(normalized_segments(path), expected, "{path}");
+        }
     }
 
     #[test]

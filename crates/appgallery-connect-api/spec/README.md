@@ -27,7 +27,7 @@ Comments API, PMS API, приложения) и раздел «AppGallery Connec
 Серверные API покупок в приложении — раздел «Server» раздела In-App Purchases каталога
 [HMSCore-References](https://developer.huawei.com/consumer/en/doc/development/HMSCore-References/api-common-statement-0000001050986127)
 (сервис заказов и сервис подписок HMS IAP).
-REST API IAP Kit для HarmonyOS 5 и новее — раздел «IAP Kit / REST API» каталога
+REST API IAP Kit для HarmonyOS 5 и новее — раздел «IAP Kit / REST APIs» каталога
 [harmonyos-references](https://developer.huawei.com/consumer/en/doc/harmonyos-references/iap-rest-common-statement):
 его операции (группа `iapkit`) лежат в снимке только для поиска и исключены с
 `callable = false` (пункт 31 ниже).

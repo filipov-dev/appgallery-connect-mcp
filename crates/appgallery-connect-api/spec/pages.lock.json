@@ -30,7 +30,7 @@
     {
       "catalog": "harmonyos-references",
       "anchor": "iap-rest-common-statement",
-      "root": "IAP Kit / REST API"
+      "root": "IAP Kit / REST APIs"
     }
   ],
   "pages": [
@@ -1404,14 +1404,14 @@
       "title": "Generating a Token for a Server-Side API Call",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "cfb64c5b43d6b33acb894f03b9b89b12782da6e0e9081417e6913e6de0f8e663"
+      "sha256": "4760f6dd54295429127f94fa48a72d7c8887781d04a592dcc29e27b78e49c90e"
     },
     {
       "id": "iap-verifying-signature",
       "title": "Verifying the Signature in the Returned Result",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "05d8ebf81dc824b8c0c497d75ac3bcdf6c2a0ea99b8e2f4d64566c360f5d53fc"
+      "sha256": "9d8f7574600ae5b9897391ef52aecdab7f190f618e274dcd2939b08a5c0c845d"
     },
     {
       "id": "iap-query-order-status",
@@ -1425,7 +1425,7 @@
       "title": "Acknowledging the Delivery for a Consumable, Non-consumable, or Non-renewable Subscription",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "491ec4c13c799b095eb429b288ac8714158ab7d6732f0125333efbed513bf0cb"
+      "sha256": "4ce897c4145f39d26ee295e3c20a04d14d28ab17ee97f67fe8d1f720ee530a2a"
     },
     {
       "id": "iap-order-query",
@@ -1453,7 +1453,7 @@
       "title": "Postponing a Subscription Renewal Date",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "ca35f6cc949ce2ea81c356b6449c154bb868807ed77a032bfd2f28af8ec164e0"
+      "sha256": "09794bafb9653e23f89924338501f11c58f62adfcd5e50619e53e16a071d0470"
     },
     {
       "id": "iap-order-info-query-by-transaction-number",
@@ -1488,14 +1488,14 @@
       "title": "Generating a Signed Purchase Parameter for a Promotion",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "ab3f69e774af3edcdb6b62198ca1ad055dbbf6cc8e1ba835b20e378389a656c8"
+      "sha256": "51d7251c4ec1957dd016655282b25ebb029868d2ff2c13c562d81eaa944c62ae"
     },
     {
       "id": "iap-key-event-notifications",
       "title": "Key Event Notifications",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "3471fddd9c3b3ce3a3445fbbd38cdeec733c191fdcdf20709631d0a090a93fc0"
+      "sha256": "025d38c6e2aa69df31fb3ba84738668415a01b47143258be5d2b20679294badf"
     },
     {
       "id": "iap-server-refund-notify-and-handle",
@@ -1523,14 +1523,14 @@
       "title": "Data Types",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "93e3b90b8f8d8f765a59266814ef1748ed32e58bd60d3e35ccdc0d5bef751fd0"
+      "sha256": "a85b6a7b322f11758a94b9a04cacbf279f82e385aa0a35ca4a8ee5fb1039a254"
     },
     {
       "id": "iap-server-error-code",
-      "title": "REST API Error Codes",
+      "title": "REST API Result Codes",
       "group": "iapkit",
       "catalog": "harmonyos-references",
-      "sha256": "8b0345c18059c58c9bbc1dfb2730b6a51ceffab3a7f6dc33f97cd935e8c46d8f"
+      "sha256": "bddfdb354dab45dbd26cd3c2c7dca6b1e4abc625ad6b8433bfb0582bcb9a8a1d"
     }
   ]
 }

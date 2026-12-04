@@ -173,7 +173,7 @@ SOURCES: tuple[Source, ...] = (
     Source(
         catalog="harmonyos-references",
         anchor="iap-rest-common-statement",
-        root="IAP Kit / REST API",
+        root="IAP Kit / REST APIs",
         page_url="https://developer.huawei.com/consumer/en/doc/harmonyos-references/",
         groups=(),
         default_group="iapkit",

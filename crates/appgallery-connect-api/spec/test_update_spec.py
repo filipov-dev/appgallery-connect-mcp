@@ -304,11 +304,11 @@ class PageTest(unittest.TestCase):
 # Каталог HMS Core: узел «Server» раздела In-App Purchases.
 IAP_TREE = [{"nodeName": "In-App Purchases", "children": [{"nodeName": "Server", "children": [
     {"nodeName": "API for Confirming the Purchase for the Order Service", "relateDocument": "iap-1"}]}]}]
-# Каталог HarmonyOS: узлы «REST API» есть и у других Kit, корень — путь «IAP Kit / REST API».
+# Каталог HarmonyOS: узлы «REST APIs» есть и у других Kit, корень — путь «IAP Kit / REST APIs».
 KIT_TREE = [
-    {"nodeName": "Push Kit", "children": [{"nodeName": "REST API", "children": [
+    {"nodeName": "Push Kit", "children": [{"nodeName": "REST APIs", "children": [
         {"nodeName": "Sending Messages", "relateDocument": "push-1"}]}]},
-    {"nodeName": "IAP Kit", "children": [{"nodeName": "REST API", "children": [
+    {"nodeName": "IAP Kit", "children": [{"nodeName": "REST APIs", "children": [
         {"nodeName": "Overview", "relateDocument": "kit-1"}]}]},
 ]
 KIT_PAGE = "<h1>Overview</h1><p>Site information.</p>"
