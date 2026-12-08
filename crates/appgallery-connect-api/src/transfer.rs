@@ -20,7 +20,8 @@
 //!   (`urlInfo.headers`): справочник требует передать её как есть, поэтому он разрешён;
 //! - служебные заголовки ([`FORBIDDEN_UPLOAD_HEADERS`]) отклоняются; `Host` и
 //!   `Content-Length` из ответа API не отправляются сами, а сверяются с адресом и
-//!   размером файла;
+//!   размером файла; `Connection: close`/`keep-alive` (приходит в ответе
+//!   `upload-url/for-obs`) пропускается, а прочие значения `Connection` отклоняются;
 //! - адрес (в нём подпись или идентификатор объекта), значения заголовков и тело ошибки
 //!   хранилища с подписью не попадают в `Debug`, тексты ошибок и логи;
 //! - повторов нет: адрес загрузки живёт около пяти минут, решение о повторе — за
@@ -54,7 +55,8 @@ use crate::scrub::scrub_secrets;
 /// `https://{domainname}.com/{objectId}` (Upload Management API), ссылка на отчёт — как
 /// «путь к файлу» (Reports API). Список составлен по доменам, на которых Huawei держит
 /// файлы AppGallery Connect:
-/// - `.myhuaweicloud.com` — объектное хранилище OBS (адреса `…/for-obs`, отчёты);
+/// - `.myhuaweicloud.com`, `.myhuaweicloud.cn`, `.myhuaweicloud.ru`, `.myhuaweicloud.eu` —
+///   региональные площадки объектного хранилища Huawei Cloud OBS (адреса `…/for-obs`, отчёты);
 /// - `.hicloud.com` — файловые серверы AppGallery (`developerfile*.hicloud.com`);
 /// - `.dbankcloud.com`, `.dbankcloud.cn`, `.dbankcloud.ru`, `.dbankcloud.eu`,
 ///   `.dbankcloud.asia` — региональные серверы хранения и раздачи файлов AppGallery;
@@ -66,6 +68,9 @@ pub const TRANSFER_HOST_SUFFIXES: &[&str] = &[
     ".huawei.com",
     ".hicloud.com",
     ".myhuaweicloud.com",
+    ".myhuaweicloud.cn",
+    ".myhuaweicloud.ru",
+    ".myhuaweicloud.eu",
     ".dbankcloud.com",
     ".dbankcloud.cn",
     ".dbankcloud.ru",
@@ -328,6 +333,16 @@ impl TransferClient {
         let mut has_content_type = false;
         for (name, value) in &request.headers {
             let lower = name.trim().to_ascii_lowercase();
+            // `upload-url/for-obs` возвращает `connection: close` в `urlInfo.headers` (вне
+            // `SignedHeaders`); соединением управляет HTTP-клиент, а для HTTP/2 заголовок
+            // `Connection` запрещён (RFC 9113). Прочие значения (например `upgrade` или имена
+            // заголовков) по-прежнему отклоняются.
+            if lower == "connection"
+                && (value.trim().eq_ignore_ascii_case("close")
+                    || value.trim().eq_ignore_ascii_case("keep-alive"))
+            {
+                continue;
+            }
             if FORBIDDEN_UPLOAD_HEADERS.contains(&lower.as_str()) || lower.starts_with("proxy-") {
                 return Err(ApiError::InvalidRequest(format!(
                     "header `{}` cannot be set on an upload request",
@@ -619,6 +634,9 @@ mod tests {
             "https://developerfile7.hicloud.com/FileServer/uploadFile",
             "https://developerfile7.hicloud.com:443/FileServer/uploadFile",
             "https://bucket.obs.cn-north-4.myhuaweicloud.com/obj/1?X-Amz-Signature=abc",
+            "https://bucket.obs.cn-north-4.myhuaweicloud.cn/obj/1",
+            "https://nsp-appgallery-agcfs-drru.obs.ru-northwest-2.myhuaweicloud.ru/obj/1",
+            "https://bucket.obs.eu-west-101.myhuaweicloud.eu/obj/1",
             "https://store-dre.dbankcloud.eu/report.csv",
             "https://store.dbankcloud.ru/report.csv",
             "https://connect-api.cloud.huawei.com/api/x",
@@ -632,11 +650,17 @@ mod tests {
         }
         for url in [
             "http://developerfile7.hicloud.com/FileServer/uploadFile",
+            "http://nsp-appgallery-agcfs-drru.obs.ru-northwest-2.myhuaweicloud.ru/obj/1",
             "https://developerfile7.hicloud.com:8443/x",
+            "https://nsp-appgallery-agcfs-drru.obs.ru-northwest-2.myhuaweicloud.ru:8443/x",
             "https://huawei.com.evil.example/x",
+            "https://myhuaweicloud.ru.evil.example/x",
             "https://evilhuawei.com/x",
+            "https://evilmyhuaweicloud.ru/x",
             "https://huawei.com/x",
+            "https://myhuaweicloud.ru/x",
             "https://.huawei.com/x",
+            "https://.myhuaweicloud.ru/x",
             "https://evil.example/x?host=files.huawei.com",
             "https://evil.example/files.huawei.com",
             "https://files.huawei.com@evil.example/x",

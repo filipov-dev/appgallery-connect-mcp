@@ -331,7 +331,7 @@ python3 -I -B -m unittest discover -s crates/appgallery-connect-api/spec -p 'tes
     - принимает ли список сертификатов пустое тело `{}` и сужает ли `certIds` выдачу до
       одного сертификата (на этом держится `save_to` списка);
     - на каких хостах лежат файлы по `certDownloadUrl` и `provisionDownloadUrl` (в примерах
-      хост скрыт; если это не `*.huawei.com`, `*.hicloud.com`, `*.myhuaweicloud.com` или
+      хост скрыт; если это не `*.huawei.com`, `*.hicloud.com`, `*.myhuaweicloud.*` или
       `*.dbankcloud.*`, скачивание будет отклонено), сколько живут ссылки и что файлы —
       `.cer` и `.p7b`, а не JSON или base64;
     - что `provisionDownloadUrl` есть и в ответе списка профилей, а `deviceList` профиля

@@ -99,6 +99,7 @@ async fn uploads_a_file_with_the_headers_from_the_api() {
             .with_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
             .with_header("x-amz-date", "20260101T000000Z")
             .with_header("Host", host_of(&server))
+            .with_header("connection", "close")
             .with_header("user-agent", "agc-upload")
             .with_header("Content-Type", "application/octet-stream")
             .with_header("Content-Length", "200000"),
@@ -123,6 +124,7 @@ async fn uploads_a_file_with_the_headers_from_the_api() {
         signature()
     );
     assert!(requests[0].headers.get("client_id").is_none());
+    assert!(requests[0].headers.get("connection").is_none());
     let sent = format!("{:?}", requests[0].headers);
     assert!(!sent.contains(&token()), "{sent}");
     assert!(!sent.contains(&client_secret()), "{sent}");
@@ -223,6 +225,14 @@ async fn upload_rejects_bad_requests_before_sending() {
             "cannot be set",
         ),
         (
+            upload().with_header("Connection", "upgrade"),
+            "`connection` cannot be set",
+        ),
+        (
+            upload().with_header("Connection", "close, authorization"),
+            "`connection` cannot be set",
+        ),
+        (
             upload().with_header("Host", "other.example.com"),
             "does not match the upload URL",
         ),
@@ -310,6 +320,33 @@ async fn transfers_go_only_to_allowed_hosts() {
         .await
         .unwrap_err();
     assert!(matches!(err, ApiError::HostNotAllowed(_)), "{err:?}");
+
+    // Редирект при загрузке на посторонний хост не выполняется.
+    Mock::given(method("PUT"))
+        .and(path("/bucket/redirect-upload"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", "https://evil.example/steal?sig=secret"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = relaxed
+        .upload_file(UploadRequest::new(
+            HttpMethod::Put,
+            format!("{}/bucket/redirect-upload", server.uri()),
+            &file,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(307));
+    let text = err.to_string();
+    assert!(
+        text.contains("redirect to a host that is not allowed"),
+        "{text}"
+    );
+    assert!(!text.contains("evil.example"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
 }
 
 #[tokio::test]

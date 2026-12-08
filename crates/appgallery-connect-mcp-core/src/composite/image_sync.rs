@@ -1045,7 +1045,7 @@ async fn apply_slot(
                 ctx,
                 &uploaded,
                 &format!(
-                    "attaching the uploaded {} to the app failed: {}",
+                    "attaching the uploaded {} to the app (`{FILE_INFO_UPDATE}`) failed: {}",
                     slot.label(),
                     describe_api_error(&err)
                 ),
@@ -1822,5 +1822,314 @@ mod tests {
         .unwrap();
         assert_eq!(forced["changes"].as_array().unwrap().len(), 2, "{forced}");
         assert!(writes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_flow_uploads_and_attaches_icon_and_screenshots_with_real_headers() {
+        let server = MockServer::start().await;
+        mount_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ru_images = dir.path().join("listing/ru-RU/images");
+        std::fs::create_dir_all(ru_images.join("screenshots")).unwrap();
+        let icon_bytes = png(216, 216, 11);
+        std::fs::write(ru_images.join("icon.png"), &icon_bytes).unwrap();
+        let mut shot_bytes = Vec::new();
+        for i in 1..=3u8 {
+            let bytes = png(1080, 1920, 20 + i);
+            std::fs::write(ru_images.join(format!("screenshots/{i}.png")), &bytes).unwrap();
+            shot_bytes.push(bytes);
+        }
+
+        // Реалистичный ответ `upload-url/for-obs` (с `Host`, `connection: close`, `user-agent`,
+        // `x-amz-content-sha256` и `x-amz-date`).
+        let received = Arc::new(Mutex::new(Vec::<(String, Vec<u8>, bool)>::new()));
+        let counter = Arc::new(Mutex::new(0usize));
+        let uri = server.uri();
+        let host = uri.trim_start_matches("http://").to_owned();
+        let sig = signature();
+        Mock::given(method("GET"))
+            .and(path(UPLOAD_PATH))
+            .respond_with(move |request: &Request| {
+                let mut n = counter.lock().unwrap();
+                *n += 1;
+                let name = request
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "fileName")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                ok(json!({"urlInfo": {
+                    "objectId": format!("RU/{OBJECT}-{n}-{name}"),
+                    "url": format!("{uri}/storage/{OBJECT}-{n}"),
+                    "method": "PUT",
+                    "headers": {
+                        "Authorization": sig,
+                        "Content-Type": "application/octet-stream",
+                        "Host": host,
+                        "connection": "close",
+                        "user-agent": "Apache-HttpClient/5.6.1 (Java/21.0.11)",
+                        "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+                        "x-amz-date": "20260101T000000Z"
+                    }
+                }}))
+            })
+            .mount(&server)
+            .await;
+        let seen = received.clone();
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::path_regex("^/storage/"))
+            .respond_with(move |request: &Request| {
+                let has_connection = request.headers.get("connection").is_some();
+                seen.lock().unwrap().push((
+                    request.url.path().to_owned(),
+                    request.body.clone(),
+                    has_connection,
+                ));
+                ResponseTemplate::new(200)
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(FILE_INFO))
+            .respond_with(ok(json!({"pkgVersion": []})))
+            .mount(&server)
+            .await;
+
+        let ctx = context(&server, dir.path(), AccessLevel::Write);
+        let result = sync(&ctx, args(json!({"languages": ["ru-RU"]})))
+            .await
+            .unwrap();
+        assert_eq!(result["uploaded_files"], 4, "{result}");
+
+        {
+            let uploads = received.lock().unwrap();
+            assert_eq!(uploads.len(), 4);
+            assert_eq!(uploads[0].1, icon_bytes);
+            assert_eq!(uploads[1].1, shot_bytes[0]);
+            assert_eq!(uploads[2].1, shot_bytes[1]);
+            assert_eq!(uploads[3].1, shot_bytes[2]);
+            assert!(uploads.iter().all(|(_, _, has_conn)| !has_conn));
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        let url_requests: Vec<&Request> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "GET" && r.url.path() == UPLOAD_PATH)
+            .collect();
+        assert_eq!(url_requests.len(), 4);
+        assert!(
+            url_requests
+                .iter()
+                .all(|r| r.url.query().unwrap().contains("chineseMainlandFlag=0"))
+        );
+
+        let attach: Vec<Value> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT" && r.url.path() == FILE_INFO)
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(attach.len(), 2);
+        assert_eq!(attach[0]["lang"], "ru-RU");
+        assert_eq!(attach[0]["fileType"], 0);
+        assert_eq!(attach[0]["files"][0]["fileName"], "icon.png");
+        assert_eq!(attach[1]["lang"], "ru-RU");
+        assert_eq!(attach[1]["fileType"], 2);
+        assert_eq!(attach[1]["imgShowType"], 0);
+        assert_eq!(attach[1]["files"][0]["fileName"], "1.png");
+        assert_eq!(attach[1]["files"][1]["fileName"], "2.png");
+        assert_eq!(attach[1]["files"][2]["fileName"], "3.png");
+
+        let text = result.to_string();
+        for secret in [OBJECT, "/storage/", "Signature=", "20260101T000000Z"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn disallowed_upload_host_reports_hostname_and_stage_without_secrets() {
+        let server = MockServer::start().await;
+        mount_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("listing/ru-RU/images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("icon.png"), png(216, 216, 15)).unwrap();
+
+        let sig = signature();
+        Mock::given(method("GET"))
+            .and(path(UPLOAD_PATH))
+            .respond_with(ok(json!({"urlInfo": {
+                "objectId": format!("RU/{OBJECT}-icon"),
+                "url": format!("https://files.evil.example/RU/{OBJECT}-icon?X-Amz-Signature=secret987654"),
+                "method": "PUT",
+                "headers": {
+                    "Authorization": sig,
+                    "Content-Type": "application/octet-stream",
+                    "Host": "files.evil.example",
+                    "connection": "close",
+                    "x-amz-date": "20260101T000000Z"
+                }
+            }})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(FILE_INFO))
+            .respond_with(ok(json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let ctx = context(&server, dir.path(), AccessLevel::Write);
+        let err = sync(&ctx, args(json!({}))).await.unwrap_err();
+        let message = err.message();
+        assert!(
+            message.contains("validating the upload URL from `upload.uploadUrl.get` failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("host `files.evil.example` is not a Huawei file host"),
+            "{message}"
+        );
+        assert!(!message.contains("host `***`"), "{message}");
+        assert!(
+            message.contains("The file was not uploaded and nothing was attached to the app"),
+            "{message}"
+        );
+        for secret in [
+            OBJECT,
+            "https://files.evil.example",
+            "secret987654",
+            "Signature=",
+            "20260101T000000Z",
+        ] {
+            assert!(!message.contains(secret), "{secret} in {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn error_diagnostics_distinguish_get_url_upload_and_attach_stages() {
+        // 1. Сбой на этапе получения URL (`upload.uploadUrl.get`).
+        let server = MockServer::start().await;
+        mount_app(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("listing/ru-RU/images");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("icon.png"), png(216, 216, 31)).unwrap();
+        Mock::given(method("GET"))
+            .and(path(UPLOAD_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ret": {"code": 204144647, "msg": "no permission"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(FILE_INFO))
+            .respond_with(ok(json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let ctx = context(&server, dir.path(), AccessLevel::Write);
+        let msg = sync(&ctx, args(json!({})))
+            .await
+            .unwrap_err()
+            .message()
+            .to_owned();
+        assert!(
+            msg.contains("getting the upload URL (`upload.uploadUrl.get`) failed"),
+            "{msg}"
+        );
+        assert!(!msg.contains("attaching the uploaded"), "{msg}");
+
+        // 2. Сбой на этапе загрузки файла в хранилище.
+        let server = MockServer::start().await;
+        mount_app(&server).await;
+        let uri = server.uri();
+        let sig = signature();
+        Mock::given(method("GET"))
+            .and(path(UPLOAD_PATH))
+            .respond_with(ok(json!({"urlInfo": {
+                "objectId": OBJECT,
+                "url": format!("{uri}/storage/{OBJECT}"),
+                "method": "PUT",
+                "headers": {"Authorization": sig}
+            }})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/storage/{OBJECT}")))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad part"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(FILE_INFO))
+            .respond_with(ok(json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let ctx = context(&server, dir.path(), AccessLevel::Write);
+        let msg = sync(&ctx, args(json!({})))
+            .await
+            .unwrap_err()
+            .message()
+            .to_owned();
+        assert!(
+            msg.contains("sending the file") && msg.contains("HTTP 400"),
+            "{msg}"
+        );
+        assert!(!msg.contains("attaching the uploaded"), "{msg}");
+        assert!(
+            !msg.contains(OBJECT) && !msg.contains("Signature="),
+            "{msg}"
+        );
+
+        // 3. Сбой на этапе прикрепления файла к приложению (`publishing.fileInfo.update`).
+        let server = MockServer::start().await;
+        mount_app(&server).await;
+        let uri = server.uri();
+        let sig = signature();
+        Mock::given(method("GET"))
+            .and(path(UPLOAD_PATH))
+            .respond_with(ok(json!({"urlInfo": {
+                "objectId": OBJECT,
+                "url": format!("{uri}/storage/{OBJECT}"),
+                "method": "PUT",
+                "headers": {"Authorization": sig}
+            }})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/storage/{OBJECT}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(FILE_INFO))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ret": {"code": 204144666, "msg": format!("invalid file {OBJECT}")}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ctx = context(&server, dir.path(), AccessLevel::Write);
+        let msg = sync(&ctx, args(json!({})))
+            .await
+            .unwrap_err()
+            .message()
+            .to_owned();
+        assert!(
+            msg.contains(
+                "attaching the uploaded ru-RU/icon to the app (`publishing.fileInfo.update`) failed"
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains("204144666"), "{msg}");
+        assert!(
+            !msg.contains(OBJECT) && !msg.contains("Signature="),
+            "{msg}"
+        );
     }
 }

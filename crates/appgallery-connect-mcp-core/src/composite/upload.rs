@@ -302,10 +302,15 @@ async fn upload_single(
             .get("urlInfo")
             .cloned()
             .unwrap_or(Value::Null);
-        let object_id = required_text(&info, "objectId", masks)
-            .ok_or_else(|| invalid_response("the upload URL response has no `urlInfo.objectId`"))?;
-        let target = parse_target(&info, masks)
-            .map_err(|reason| invalid_response(&format!("the upload URL is unusable: {reason}")))?;
+        let object_id = required_text(&info, "objectId", masks).ok_or_else(|| {
+            invalid_response(
+                UPLOAD_URL,
+                "the upload URL response has no `urlInfo.objectId`",
+            )
+        })?;
+        let target = parse_target(&info, masks).map_err(|reason| {
+            invalid_response(UPLOAD_URL, &format!("the upload URL is unusable: {reason}"))
+        })?;
         let request = target.request(spec.path, 0, spec.size);
         match ctx.api.upload_file(request).await {
             Ok(_) => {
@@ -327,6 +332,20 @@ async fn upload_single(
                     "повтор загрузки файла с новым адресом"
                 );
                 tokio::time::sleep(backoff(tuning.retry_delay, retries)).await;
+            }
+            Err(err @ ApiError::HostNotAllowed(_)) => {
+                return Err(ToolError::new(format!(
+                    "validating the upload URL from `{UPLOAD_URL}` failed: {}. The file was not \
+                     uploaded and nothing was attached to the app",
+                    describe_api_error(&err)
+                )));
+            }
+            Err(err @ ApiError::InvalidRequest(_)) => {
+                return Err(ToolError::new(format!(
+                    "validating the upload request from `{UPLOAD_URL}` failed: {}. The file was \
+                     not uploaded and nothing was attached to the app",
+                    describe_api_error(&err)
+                )));
             }
             Err(err) => {
                 return Err(ToolError::new(format!(
@@ -374,10 +393,18 @@ async fn upload_multipart(
     )
     .await?;
     let body = json_body(&response);
-    let object_id = required_text(body, "objectId", masks)
-        .ok_or_else(|| invalid_response("the chunked upload response has no `objectId`"))?;
-    let upload_id = required_text(body, "nspUploadId", masks)
-        .ok_or_else(|| invalid_response("the chunked upload response has no `nspUploadId`"))?;
+    let object_id = required_text(body, "objectId", masks).ok_or_else(|| {
+        invalid_response(
+            MULTIPART_INIT,
+            "the chunked upload response has no `objectId`",
+        )
+    })?;
+    let upload_id = required_text(body, "nspUploadId", masks).ok_or_else(|| {
+        invalid_response(
+            MULTIPART_INIT,
+            "the chunked upload response has no `nspUploadId`",
+        )
+    })?;
     let part_bytes = part_size(
         tuning.part_bytes,
         uint(body.get("nspPartMinSize")),
@@ -417,9 +444,10 @@ async fn upload_multipart(
             );
             let response = execute(ctx, request, &step).await?;
             let info = part_info(json_body(&response), &key).ok_or_else(|| {
-                invalid_response(&format!(
-                    "the chunk URL response has no `uploadInfoMap.{key}`"
-                ))
+                invalid_response(
+                    MULTIPART_PARTS,
+                    &format!("the chunk URL response has no `uploadInfoMap.{key}`"),
+                )
             })?;
             let part_object_id = info
                 .get("partObjectId")
@@ -428,7 +456,10 @@ async fn upload_multipart(
                 .to_owned();
             masks.add(&part_object_id);
             let target = parse_target(&info, masks).map_err(|reason| {
-                invalid_response(&format!("the URL of part {number} is unusable: {reason}"))
+                invalid_response(
+                    MULTIPART_PARTS,
+                    &format!("the URL of part {number} is unusable: {reason}"),
+                )
             })?;
             match ctx
                 .api
@@ -471,6 +502,22 @@ async fn upload_multipart(
                         "повтор части с новым адресом"
                     );
                     tokio::time::sleep(backoff(tuning.retry_delay, part_retries)).await;
+                }
+                Err(err @ ApiError::HostNotAllowed(_)) => {
+                    return Err(ToolError::new(format!(
+                        "validating the upload URL of part {number} of {count} from \
+                         `{MULTIPART_PARTS}` failed: {}. The part was not uploaded, the parts \
+                         were not merged and nothing was attached to the app",
+                        describe_api_error(&err)
+                    )));
+                }
+                Err(err @ ApiError::InvalidRequest(_)) => {
+                    return Err(ToolError::new(format!(
+                        "validating the upload request of part {number} of {count} from \
+                         `{MULTIPART_PARTS}` failed: {}. The part was not uploaded, the parts \
+                         were not merged and nothing was attached to the app",
+                        describe_api_error(&err)
+                    )));
                 }
                 Err(err) => {
                     return Err(ToolError::new(format!(
@@ -556,10 +603,10 @@ fn json_body(response: &ApiResponse) -> &Value {
     response.body.json().unwrap_or(&NULL)
 }
 
-fn invalid_response(reason: &str) -> ToolError {
+fn invalid_response(operation: &str, reason: &str) -> ToolError {
     ToolError::new(format!(
-        "AppGallery Connect returned an unexpected upload response ({reason}); nothing was \
-         attached to the app"
+        "getting the upload URL (`{operation}`) failed: AppGallery Connect returned an unexpected \
+         upload response ({reason}); nothing was attached to the app"
     ))
 }
 
@@ -635,7 +682,22 @@ fn parse_target(info: &Value, masks: &mut Masks) -> Result<Target, String> {
             _ => return Err("malformed headers".into()),
         };
         let lower = name.to_ascii_lowercase();
-        if lower != "content-type" && lower != "content-length" {
+        // `Host` — имя хоста хранилища (не секрет); его маскирование превращает диагностику
+        // `host `<name>` is not a Huawei file host` в `host `***`` и скрывает причину сбоя.
+        // Пропускаем только чистое имя хоста без пути, query и учётных данных, а также
+        // типовые значения `Connection`.
+        let is_plain_host = lower == "host"
+            && !value
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '@'));
+        let is_plain_connection = lower == "connection"
+            && (value.trim().eq_ignore_ascii_case("close")
+                || value.trim().eq_ignore_ascii_case("keep-alive"));
+        if lower != "content-type"
+            && lower != "content-length"
+            && !is_plain_host
+            && !is_plain_connection
+        {
             masks.add(&value);
         }
         list.push((name.clone(), value));
@@ -813,6 +875,35 @@ mod tests {
         assert_eq!(target.headers.len(), 2);
         assert!(masks.apply("AWS4-secret-value").contains("***"));
         assert!(!masks.apply("application/octet-stream").contains("***"));
+
+        // `Host` с именем хоста и `connection: close` не попадают в маски, чтобы в ошибке
+        // проверки адреса оставался hostname (а не `host `***``).
+        let mut host_masks = Masks::default();
+        let host_sig = ["AWS4-HMAC-SHA256 ", "Signature=deadbeef01"].concat();
+        parse_target(
+            &json!({
+                "url": "https://files.evil.example/RU/secret-obj-1?X-Amz-Signature=sig987654",
+                "method": "PUT",
+                "headers": {
+                    "Authorization": host_sig,
+                    "Host": "files.evil.example",
+                    "connection": "close",
+                    "Content-Type": "application/octet-stream",
+                    "x-amz-date": "20260101T000000Z"
+                }
+            }),
+            &mut host_masks,
+        )
+        .unwrap();
+        let diag = host_masks.apply("host `files.evil.example` is not a Huawei file host");
+        assert_eq!(diag, "host `files.evil.example` is not a Huawei file host");
+        let leaked = host_masks.apply(&format!(
+            "url=https://files.evil.example/RU/secret-obj-1?X-Amz-Signature=sig987654 auth={host_sig} date=20260101T000000Z"
+        ));
+        assert!(!leaked.contains("secret-obj-1"), "{leaked}");
+        assert!(!leaked.contains("sig987654"), "{leaked}");
+        assert!(!leaked.contains("deadbeef01"), "{leaked}");
+        assert!(!leaked.contains("20260101T000000Z"), "{leaked}");
 
         let target = parse_target(&json!({"url": "https://h.example.com/o"}), &mut masks).unwrap();
         assert!(target.headers.is_empty());
